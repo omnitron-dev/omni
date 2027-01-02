@@ -57,7 +57,8 @@ function consumedPublication(db: Database, event: ConfirmedRelease, candidate: C
       !files || !files.rootId || path.posix.basename(files.path) !== candidate.id ||
       attempt.protocol !== (view.stageGatewayLua ? 2 : 1)) return false;
   if (view.stageGatewayLua && read<string>('release:prepared-gateway-module:' + prepared) !== candidate.digest) return false;
-  const job = read<{ view: FileTransfer }>('files:job:' + view.fileTransferId)?.view;
+  const transfer = read<{ view: FileTransfer; directoryReceipt?: string }>('files:job:' + view.fileTransferId);
+  const job = transfer?.view;
   if (job?.id !== view.fileTransferId || job.state !== 'completed' || job.publication !== 'complete' ||
       job.cleanupPending || job.error || job.archive?.output !== 'directory' || job.archive.name !== candidate.id ||
       job.destination?.nodeId !== files.nodeId || job.destination.rootId !== files.rootId ||
@@ -65,7 +66,8 @@ function consumedPublication(db: Database, event: ConfirmedRelease, candidate: C
 
   // An identically named rebuild is not the publication that was consumed.
   const directory = fs.lstatSync(path.join(source.input.storeRoot, candidate.id), { bigint: true });
-  return directory.isDirectory() && attempt.source.directory === directory.dev + ':' + directory.ino;
+  if (!directory.isDirectory() || attempt.source.directory !== directory.dev + ':' + directory.ino) return false;
+  return { upload: uuid(transfer?.directoryReceipt) ? transfer.directoryReceipt : undefined };
 }
 
 type Row = { key: string; value: string; updated_at: string };
@@ -119,17 +121,17 @@ function historicalDeployment(db: Database, event: ConfirmedRelease, candidate: 
       if (!references.delete(remoteReleaseSourceKey(event.project, event.stack, prepared))) return false;
       references.delete('release:prepared-gateway-module:' + prepared);
       const [attempt] = references;
-      if (references.size !== 1 || !attempt?.startsWith('release:prepare-attempt:' + scope + ':') ||
-          !consumedPublication(db, event, candidate, live, prepared, attempt, row.updated_at)) return false;
+      if (references.size !== 1 || !attempt?.startsWith('release:prepare-attempt:' + scope + ':')) return false;
 
       // Other owners can refer only to the opaque grant. Keep all such
       // references except its own immutable publication records.
-      return !db.prepare(`SELECT 1 FROM state_kv WHERE
+      if (db.prepare(`SELECT 1 FROM state_kv WHERE
         (key GLOB 'release:*' OR key GLOB 'lifecycle:*' OR key GLOB 'stack:*' OR key GLOB 'pipeline:*')
         AND (instr(key, ?) OR instr(value, ?)) AND key NOT IN (?, ?, ?, ?, ?, ?, ?, ?) LIMIT 1`)
         .get(prepared, prepared, row.key, successor.key, attempt, remoteReleaseSourceKey(event.project, event.stack, prepared),
           'release:prepared-applications:' + prepared, 'release:installations:' + prepared,
-          'release:prepared-gateway:' + prepared, 'release:prepared-gateway-module:' + prepared);
+          'release:prepared-gateway:' + prepared, 'release:prepared-gateway-module:' + prepared)) return false;
+      return consumedPublication(db, event, candidate, live, prepared, attempt, row.updated_at);
     }
     if (!uuid(op.priorStop)) return false;
     successor = row;
@@ -142,7 +144,7 @@ function historicalDeployment(db: Database, event: ConfirmedRelease, candidate: 
 
 /** Called twice, including immediately before retirement. Never use a
  * registration filter for the initial scan. Detached owners retain pins. */
-export function unreferencedArchive(db: Database, event: ConfirmedRelease, candidate: Candidate, live: RemotePlacement) {
+export function unreferencedArchive(db: Database, event: ConfirmedRelease, candidate: Candidate, live?: RemotePlacement) {
   const { id, digest } = candidate;
   const matches = db.prepare(`SELECT key FROM state_kv WHERE
     (key GLOB 'release:*' OR key GLOB 'lifecycle:*' OR key GLOB 'stack:*' OR key GLOB 'pipeline:*')
@@ -162,7 +164,7 @@ export function unreferencedArchive(db: Database, event: ConfirmedRelease, candi
       json_extract(value,'$.view.state') IN ('planning','running') OR
       ((instr(value, ?) OR instr(value, ?)) AND (coalesce(json_extract(value,'$.view.state'),'') NOT IN ('completed','cancelled')
         OR json_extract(value,'$.view.cleanupPending')))) LIMIT 1`).get(id, digest)) return false;
-  if (matches.length === 0) return true;
-  if (matches.length < 4 || matches.length > 5) return false;
+  if (matches.length === 0) return { upload: undefined };
+  if (!live || matches.length < 4 || matches.length > 5) return false;
   return historicalDeployment(db, event, candidate, live, new Set(matches.map(row => row.key)));
 }

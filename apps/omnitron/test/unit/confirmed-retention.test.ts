@@ -1,11 +1,21 @@
 import 'reflect-metadata';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, expect, it, vi } from 'vitest';
+import { jwtVerify } from 'jose';
+import { EventEmitter as ServiceEvents } from '@omnitron-dev/eventemitter';
+import { Public, Service } from '@omnitron-dev/titan/decorators';
+import { createNullLogger } from '@omnitron-dev/titan/module/logger';
+import { Netron } from '@omnitron-dev/titan/netron';
+import { AuthenticationManager, AuthorizationManager } from '@omnitron-dev/titan/netron/auth';
+import { TcpTransport } from '@omnitron-dev/titan/netron/transport/tcp';
+import { mintServiceToken } from '../../src/cluster/mesh-link.js';
+import { SlaveConnector } from '../../src/cluster/slave-connector.js';
+import { createDaemonPrincipalValidator, createDaemonTokenValidator } from '../../src/services/daemon-authority.js';
 import { retainConfirmedRelease, supersededReleases } from '../../src/release/confirmed-retention.js';
 import { loadRelease } from '../../src/release/load.js';
 import { listReleaseIds, readReleaseDetail } from '../../src/release/store.js';
@@ -13,7 +23,15 @@ import type { ReleaseManifest } from '../../src/release/manifest.js';
 import { inspectInstalledArtifacts } from '../../src/release/installed-artifacts.js';
 import { boundedInstalledNodeRead } from '../../src/release/installed-release.js';
 import { ProjectService } from '../../src/services/project.service.js';
+import { NodeStackStop } from '../../src/project/node-stack-stop.js';
 import { ReleaseRpcService } from '../../src/services/release.rpc-service.js';
+import { FileNode } from '../../src/files/file-node.js';
+import { FileNodeRpcService } from '../../src/files/file-node.rpc-service.js';
+import { FilesRpcService } from '../../src/files/files.rpc-service.js';
+import { createAuthContextWrapper, getCurrentAuth, runWithAuth } from '../../src/services/auth-context.js';
+import { beginPreparation } from '../../src/project/release-preparation.js';
+import * as loader from '../../src/release/load.js';
+import * as defaults from '../../src/config/defaults.js';
 
 const sha = (bytes: string) => createHash('sha256').update(bytes).digest('hex');
 const payload = 'archive';
@@ -39,14 +57,17 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true });
 });
 
-function fixture() {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'retention-test-')));
-  roots.push(root);
-  for (const row of rows) {
+function fixture(receiving = false, builds = rows) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'retention-test-')));
+  roots.push(home);
+  if (receiving) vi.spyOn(defaults, 'OMNITRON_HOME', 'get').mockReturnValue(home);
+  const root = receiving ? path.join(home, 'releases') : home;
+  for (const row of builds) {
     const dir = path.join(root, row.id);
     fs.mkdirSync(path.join(dir, 'artifacts'), { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(row.manifest), { mode: 0o600 });
-    fs.writeFileSync(path.join(dir, 'artifacts', 'alpha-1.tar.gz'), payload, { mode: 0o600 });
+    for (const artifact of row.manifest.artifacts)
+      fs.writeFileSync(path.join(dir, 'artifacts', artifact.app + '-' + artifact.version + '.tar.gz'), payload, { mode: 0o600 });
     fs.writeFileSync(path.join(dir, 'build.log'), 'evidence');
   }
   const record = vi.fn(async (_candidate: unknown, _history: string) => {});
@@ -318,3 +339,315 @@ it.each(['external store', 'new override', 'busy', 'unconfirmed', 'worker', 'his
       expect(retry).not.toHaveBeenCalled();
     } finally { db.close(); }
   });
+
+@Service('OmnitronDaemon@1.0.0')
+class Heartbeat {
+  @Public({ auth: { allowAnonymous: true } })
+  ping() { return { version: 'fixture' }; }
+}
+
+/** Only the tunnel is simulated. Two real Netron peers exchange signed,
+ * disposable service identities on an ephemeral numeric loopback port. */
+function localMesh(service: FileNodeRpcService) {
+  const logger = createNullLogger(), server = new Netron(logger);
+  const secret = randomBytes(32).toString('hex'), host = '127.0.0.1', pin = randomUUID();
+  let subject = 'mesh:publisher', port: number;
+  const connector = new SlaveConnector(logger, null, { dial: async target => {
+    if (target.host !== host || target.port !== port) throw Error('Unexpected endpoint');
+    return { via: 'ssh-tunnel', managementIdentity: pin, url: 'tcp://' + host + ':' + port,
+      token: await mintServiceToken(secret, subject) };
+  } });
+  const connect = async (identity = 'mesh:publisher') => {
+    if (port) await connector.removeSlave(host, port);
+    subject = identity;
+    port = (server.transportServers.get('tcp') as { port: number }).port;
+    await connector.addSlave({ host, port, nodeId: 'recipient' });
+    expect(await connector.waitUntilConnected(host, port, 3000)).toBe(true);
+  };
+  return {
+    connector, connect,
+    target: () => ({ host, port, managementIdentity: pin }),
+    bind: (nodeId = 'recipient', identity = pin) =>
+      connector.pinnedService(host, port, nodeId, identity, 'OmnitronFileNode'),
+    async start() {
+      server.configureAuth(new AuthenticationManager(logger, {
+        authenticate: async () => { throw Error('Token required'); },
+        validateToken: createDaemonTokenValidator(async token =>
+          (await jwtVerify(token, new TextEncoder().encode(secret), { issuer: 'omnitron', algorithms: ['HS256'] })).payload, null),
+      }), new AuthorizationManager(logger));
+      server.registerTransport('tcp', () => new TcpTransport());
+      server.registerTransportServer('tcp', { name: 'tcp', options: { host, port: 0,
+        invocationWrapper: createAuthContextWrapper({ validatePrincipal: createDaemonPrincipalValidator(null) }) } });
+      await server.start();
+      await server.peer.exposeService(new Heartbeat());
+      await server.peer.exposeService(service);
+      await connect();
+    },
+    async close() {
+      try { await connector.dispose(); } finally { await server.stop(); }
+    },
+  };
+}
+
+function memoryState() {
+  const state = new DatabaseSync(':memory:');
+  state.exec('CREATE TABLE state_kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)');
+  let clock = Date.now();
+  const put = (key: string, value: unknown) => {
+    clock = Math.max(Date.now(), clock) + 1;
+    state.prepare('INSERT OR REPLACE INTO state_kv VALUES (?,?,?)').run(key, JSON.stringify(value), new Date(clock).toISOString());
+  };
+  const remove = (key: string) => state.prepare('DELETE FROM state_kv WHERE key = ?').run(key);
+  return {
+    close: () => state.close(),
+    kvSetSync: put, kvDeleteSync: remove,
+    kvUpdateSync<T>(key: string, update: (value: T | null) => T) {
+      const value = update(this.kvGetSync<T>(key));
+      put(key, value);
+      return value;
+    },
+    kvGetSync<T>(key: string): T | null {
+      const row = state.prepare('SELECT value FROM state_kv WHERE key=?').get(key);
+      return row ? JSON.parse(String(row['value'])) : null;
+    },
+    initSync: () => ({ prepare: state.prepare.bind(state), transaction: (work: () => unknown) => ({ immediate() {
+      state.exec('BEGIN IMMEDIATE');
+      try { const result = work(); state.exec('COMMIT'); return result; }
+      catch (error) { state.exec('ROLLBACK'); throw error; }
+    } }) }),
+  };
+}
+
+it('retires only the exact acknowledged Netron publication behind the managed stop, launch and local writer fences', async () => {
+  vi.stubEnv('OMNITRON_RELEASES_DIR', undefined);
+  const manifest = { ...prior.manifest, artifacts: [...prior.manifest.artifacts, { ...prior.manifest.artifacts[0]!, app: 'beta' }] };
+  const returned = { ...prior, manifest, digest: sha(JSON.stringify(manifest)) };
+  const { root, archive } = fixture(true, rows.slice(2, -1)), builds = [old, returned, ...rows.slice(2)];
+  const { root: source } = fixture(false, builds);
+  // The peers share the runner, never a release store or state database.
+  vi.spyOn(loader, 'releasesRoot').mockImplementation(() =>
+    getCurrentAuth()?.metadata?.['principalType'] === 'service' ? root : source);
+  const store = memoryState(), journal = memoryState();
+  const { kvSetSync: put, kvDeleteSync: remove } = store;
+  const sender = new FileNode([{ id: 'store', label: 'Source', path: source }], journal, path.join(source, '.cache'));
+  const receiver = new FileNode([{ id: 'store', label: 'Target', path: root }], store);
+  const runtime = { project: event.project, stack: 'deployed' }, origin = { project: event.project, stack: event.stack };
+  const generation = randomUUID(), handle = event.project + '/deployed/alpha';
+  const app = { name: handle, generation, pid: 1234, status: 'online',
+    release: { state: 'confirmed', basis: 'verified-launch', launchId: generation, releaseId: latest.id, manifestSha256: latest.digest } };
+  const run = { ...runtime, revision: 9, phase: 'running', apps: [{ name: handle, generation }] };
+  const definition = sha('allocation'), revision = 8, previous = randomUUID();
+  const priorRun = { ...runtime, revision: revision - 1, phase: 'running' as const, apps: [{ name: handle, generation: previous }] };
+  let stopped = false;
+  const nodeStackStop = new NodeStackStop(store, {
+    execution: {
+      list: () => [{ ...app, status: 'online', generation: previous, release: { ...app.release, releaseId: returned.id,
+        manifestSha256: returned.digest, launchId: previous } }] as never,
+      inspectStackExecution: async () => stopped ? { ...priorRun, phase: 'stopped', revision } : priorRun,
+      stopStackExecution: async ({ operationId }) => {
+        stopped = true;
+        return { ...runtime, operationId, revision, stopped: [handle], observedAt: new Date().toISOString() };
+      },
+    },
+    definition: async () => ({ runtime, fingerprint: definition }), containers: async () => [],
+    disableResume: vi.fn(), forgetInfrastructureHold: vi.fn(), retireInfrastructure: vi.fn(), removeContainer: vi.fn(),
+  });
+  const fresh = vi.fn(async () => {});
+  const project = Object.assign(Object.create(ProjectService.prototype), {
+    daemonStateStore: store, captureRecoveryState: vi.fn(), nodeStackStop,
+    getLoadedConfig: () => ({}), registry: { get: () => ({ registeredAt: '2026-01-01T00:00:00Z' }) },
+    resolveStacks: () => ({ deployed: { type: 'local', infrastructureOwnership: 'controller', managedOrigin: origin } }),
+    orchestrator: { inspectStackExecution: async () => structuredClone(run), list: () => [app] },
+  }) as ProjectService;
+  const rpc = new FileNodeRpcService(receiver, (notice, guard) => project.confirmArchiveRetirement(notice, guard, fresh));
+  const mesh = localMesh(rpc);
+  const admin = { userId: 'operator', roles: ['admin'], permissions: [], metadata: { sessionId: 'session' } };
+  const files = new FilesRpcService(sender, async (node, actor, request) => mesh.bind(node)('invoke', { actor, request }),
+    { validateSession: async () => ({ id: admin.userId, role: 'admin' }) } as never, { record: async () => {} }, journal);
+  try {
+    await mesh.start();
+    const registration = sha('registered'), pin = sha('pinned'), nodeId = 'recipient';
+    const publisher = Object.assign(Reflect.construct(ServiceEvents, [], ProjectService), {
+      daemonStateStore: journal, captureRecoveryState: vi.fn(),
+      getSlaveConnector: () => mesh.connector, placementRecipient: mesh.target,
+      registeredRemoteScope: () => ({ fingerprint: registration }), findRegisteredRemoteScope: () => ({ fingerprint: registration }),
+    }) as unknown as ProjectService;
+    const writer = publisher as unknown as {
+      retainPreparation(source: object, attempt: ReturnType<typeof beginPreparation>, installation: undefined, transfer: string): void;
+      afterReleaseConfirmed(confirmed: typeof event): void;
+    };
+    const uploads = new Map<string, string>();
+    let priorSelection = sha('initial'), priorStop: string | null = null, rollback = { release: 'base', prepared: sha('base') };
+    for (const { id, digest } of [old, returned, latest]) {
+      const src = { nodeId: 'local', rootId: 'store', path: id };
+      const identity = { ...origin, nodeId, release: id, manifestSha256: digest };
+      const attempt = beginPreparation(journal as never, identity, registration, pin);
+      attempt.producer(await loadRelease(id, source), source);
+      const { version } = await runWithAuth(admin, () => files.stat(src));
+      const transfer = await runWithAuth(admin, () => files.copy({ sources: [{ ...src, version }],
+        destination: { nodeId, rootId: 'store', path: '' }, archive: { format: 'tar', output: 'directory', name: id } }));
+      await vi.waitFor(async () => expect((await runWithAuth(admin, () => files.transfers())).find(t => t.id === transfer.id))
+        .toMatchObject({ state: 'completed', publication: 'complete' }), { timeout: 3000 });
+      const receipt = journal.kvGetSync<{ directoryReceipt: string }>('files:job:' + transfer.id)!.directoryReceipt;
+      expect(receipt).toBeTruthy();
+      expect(JSON.stringify(await runWithAuth(admin, () => files.transfers()))).not.toContain(receipt);
+      uploads.set(id, receipt);
+      attempt.publication(transfer.id, { nodeId, rootId: 'store', path: id });
+      const prepared = sha('prepared-' + id), selectionDigest = sha('selection-' + id), stopId = randomUUID();
+      const input = { nodeId, storeRoot: source, manifestSha256: digest, declarationsSha256: sha('declarations') };
+      writer.retainPreparation({ receipt: { ...identity, digest: prepared }, record: { release: id, input, registration, recipient: pin } },
+        attempt, undefined, transfer.id);
+      const review = { ...origin, nodeId, release: id, digest: id === latest.id ? event.review : sha(id), prepared, rollback,
+        stop: { digest: sha('stop-' + id), applications: ['alpha'], containers: [] } };
+      journal.kvSetSync('release:deployment:alias/live:' + review.digest, {
+        review, phase: 'confirmed', priorSelection, priorStop, stopId, selectionDigest,
+      });
+      priorStop = stopId;
+      priorSelection = selectionDigest;
+      rollback = { release: id, prepared };
+    }
+    const upload = uploads.get(old.id)!;
+    const key = 'files:release-ack:' + upload;
+    expect(store.kvGetSync(key)).toMatchObject({ peer: 'mesh:publisher', release: old.id, digest: old.digest });
+    expect(store.kvGetSync('files:upload:' + upload)).toBeNull();
+    const plan = await nodeStackStop.prepare({ ...origin, applications: true });
+    const { operationId: stop } = await nodeStackStop.execute(plan);
+    const notice = { event, upload, digest: old.digest, rollback: returned.id, stop, definition, revision,
+      apps: [{ handle, generation, pid: app.pid }] };
+    const stopKey = 'lifecycle:node-stack-stops:v1';
+    const saved = store.kvGetSync<Record<string, object>>(stopKey)!['alias/live']!;
+    expect(saved).toMatchObject({ archiveRollback: { id: returned.id, manifestSha256: returned.digest } });
+    const send = (change = {}) => mesh.bind()('confirmArchiveRetirement', { ...notice, ...change });
+    for (const row of [latest, returned]) expect(await send({ upload: uploads.get(row.id), digest: row.digest })).toBe(false);
+    for (const change of [{ directory: 'injected' }, { upload: randomUUID() }, { digest: returned.digest }, { rollback: old.id }, { rollback: rows[3]!.id }, { stop: randomUUID() },
+      { revision: 2 }, { definition: sha('other') }, { event: { ...event, stack: 'other' } },
+      { apps: [{ handle, generation: randomUUID(), pid: app.pid }] }]) expect(await send(change)).toBe(false);
+    expect(() => mesh.bind('other')).toThrow('verified management');
+    expect(() => mesh.bind('recipient', randomUUID())).toThrow('verified management');
+    const stale = mesh.bind();
+    await mesh.connect('mesh:other');
+    await expect(stale('confirmArchiveRetirement', notice)).rejects.toThrow('connection changed');
+    expect(await send()).toBe(false);
+    await mesh.connect();
+    expect(await runWithAuth(admin, () => rpc.confirmArchiveRetirement(notice))).toBe(false);
+    put(stopKey, { 'alias/live': { ...saved, phase: 'failed' } });
+    expect(await send()).toBe(false);
+    put(stopKey, { 'alias/live': { ...saved, archiveRollback: undefined } });
+    expect(await send()).toBe(false);
+    put(stopKey, { 'alias/live': saved });
+    for (const debt of ['files:upload:pending', 'files:archive:partial', 'release:prepared:foreign', 'pipeline:job:pending']) {
+      put(debt, { release: old.id });
+      expect(await send()).toBe(false);
+      remove(debt);
+    }
+    fresh.mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('owner changed'));
+    expect(await send()).toBe(false);
+    // The second owner snapshot has the same generation, PID and handles.
+    fresh.mockImplementationOnce(async () => { run.revision++; });
+    expect(await send()).toBe(false);
+    expect(run.revision).toBe(10);
+    run.revision = 9;
+    // An unchanged total size and a valid first archive do not prove rollback.
+    const backup = path.join(root, returned.id, 'artifacts', 'beta-1.tar.gz');
+    fs.writeFileSync(backup, 'damaged');
+    expect(fs.statSync(backup).size).toBe(payload.length);
+    expect(await send()).toBe(false);
+    fs.writeFileSync(backup, payload);
+    // An identical replacement after hashing is still a different file.
+    const inode = fs.statSync(backup).ino;
+    fresh.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+      fs.writeFileSync(backup + '.new', payload, { mode: 0o600 });
+      fs.renameSync(backup + '.new', backup);
+    });
+    expect(await send()).toBe(false);
+    expect(fs.statSync(backup).ino).not.toBe(inode);
+    expect(fs.readFileSync(archive, 'utf8')).toBe(payload);
+    expect(store.kvGetSync(key)).not.toHaveProperty('retired');
+    let duplicate: unknown;
+    fresh.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+      duplicate = await send();
+      app.generation = randomUUID();
+    });
+    expect(await send()).toBe(false);
+    expect(duplicate).toBe(false);
+    expect(app.generation).not.toBe(generation);
+    app.generation = generation;
+    const folder = path.dirname(archive);
+    fs.renameSync(folder, folder + '-saved');
+    fs.cpSync(folder + '-saved', folder, { recursive: true });
+    expect(await send()).toBe(false);
+    fs.rmSync(folder, { recursive: true });
+    fs.renameSync(folder + '-saved', folder);
+    expect(fs.readFileSync(archive, 'utf8')).toBe(payload);
+    const sourceStop = { id: priorStop, intentCommitted: true, phase: 'stopped', completedAt: new Date().toISOString(),
+      nodes: [{ nodeId, outcome: 'stopped', operationId: stop, definition, execution: { ...runtime, revision } }] };
+    journal.kvSetSync('stack:alias/live:last-stop', { ...sourceStop, deploymentReview: event.review });
+    const confirmation = { id: latest.id, manifestSha256: latest.digest, nodeId, apps: notice.apps };
+    const selected = { ...rollback, manifestSha256: latest.digest, nodeId, pin };
+    Object.assign(publisher, {
+      placement: () => ({ selected, confirmation, registration, activated: true, sourceStop,
+        receipt: { digest: priorSelection, stopId: priorStop } }),
+      getLoadedConfig: () => ({}), listProjectRegistrations: () => [{ name: origin.project }],
+      listStacks: () => [{ name: origin.stack, type: 'remote', status: 'running', apps: [app], selectedRelease: confirmation,
+        launchConfirmation: confirmation, deploymentOperation: { phase: 'confirmed', release: latest.id, rollbackRelease: returned.id } }],
+    });
+    const audit: string[] = [];
+    new ReleaseRpcService({ root: () => source, activeBuildCount: 0, builds: () => [] } as never,
+      { available: true, latestPerResource: async () => [], record: async ({ action }: { action: string }) => audit.push(action) } as never,
+      publisher);
+    // An unresolved reference on either side suppresses the automatic operation.
+    journal.kvSetSync('pipeline:job:pending', { release: old.id });
+    expect(publisher.withUnreferencedRelease(event, old, () => true)).toBeUndefined();
+    journal.kvDeleteSync('pipeline:job:pending');
+    expect(publisher.withUnreferencedRelease(event, old, id => id)).toBe(upload);
+    writer.afterReleaseConfirmed(event);
+    await vi.waitFor(() => expect(audit).toEqual(['release.retention.archived', 'release.retention.recipient-archived']),
+      { timeout: 3000 });
+    expect(await send()).toBe(false);
+    expect(store.kvGetSync(key)).toMatchObject({ retired: event.review, successor: latest.id });
+    expect(fs.existsSync(archive)).toBe(false);
+    expect(fs.existsSync(path.join(root, old.id, 'manifest.json'))).toBe(true);
+    for (const dir of [source, root]) {
+      expect(fs.readdirSync(path.join(dir, old.id, loader.retiredArtifacts))).toEqual([]);
+      for (const row of builds.slice(1)) await expect(loadRelease(row.id, dir)).resolves.toMatchObject({ manifestSha256: row.digest });
+    }
+  } finally {
+    await files.dispose();
+    await mesh.close();
+    await Promise.all([sender.dispose(), receiver.dispose()]);
+    store.close();
+    journal.close();
+  }
+});
+
+it.each(['confirmed', 'lost reply', 'audit failed', 'new build'])('publishes a retirement only after the controller audit, %s', async outcome => {
+  vi.stubEnv('OMNITRON_RELEASES_DIR', undefined);
+  const { root, archive } = fixture(), { service, db } = owner();
+  const upload = randomUUID(), actions: string[] = [];
+  const releases = { root: () => root, activeBuildCount: 0, builds: () => [] };
+  const audit = { available: true, latestPerResource: async () => [],
+    record: async ({ action }: { action: string }) => {
+      actions.push(action);
+      if (action === 'release.retention.archived' && outcome === 'audit failed') throw Error('audit unavailable');
+      if (action === 'release.retention.archived' && outcome === 'new build') releases.activeBuildCount++;
+    } };
+  const send = vi.fn(async () => {
+    expect(fs.existsSync(archive)).toBe(false);
+    expect(actions).toEqual(['release.retention.archived']);
+    if (outcome === 'lost reply') throw Error('lost reply');
+    return true;
+  });
+  Object.assign(service, {
+    withUnreferencedRelease: (_event: unknown, candidate: { id: string }, commit: (id: string) => unknown) =>
+      candidate.id === old.id ? commit(upload) : undefined,
+    notifyArchiveRetirement: send,
+  });
+  new ReleaseRpcService(releases as never, audit as never, service as never);
+  try {
+    service.onConfirmation(event);
+    const result = outcome === 'confirmed' ? 'recipient-archived' : outcome === 'audit failed' ? 'deferred' : 'recipient-deferred';
+    await vi.waitFor(() => expect(actions).toEqual(['release.retention.archived', 'release.retention.' + result]));
+    if (outcome === 'audit failed' || outcome === 'new build') expect(send).not.toHaveBeenCalled();
+    else expect(send).toHaveBeenCalledExactlyOnceWith(event, { id: old.id, digest: old.digest }, upload);
+  } finally { db.close(); }
+});

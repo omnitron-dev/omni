@@ -73,6 +73,7 @@ import { assertRestoredReplicas, assertRolloutCapacity, checkCapacity, orderRepl
 import { topologySpec } from '../project/topology-plan.js';
 import { StackTargets, type StackTarget } from '../project/stack-targets.js';
 import { type PreparedRemoteSourceRecord, unreferencedArchive } from '../project/release-retention.js';
+import { retainRecipientArchive, type ArchiveNotice } from '../project/recipient-retention.js';
 import { confirmStoppedPlacement, inversePreservedLaunch, placementProvisionIntent, remotePlacementReview, reviewReleasePreservation, reviewUnchangedGatewayReturn, type PlacementEndpoint, type RemotePlacement } from '../project/remote-placement.js';
 import { cleanRegisteredCommit, committedStackDeclaration, confirmRegisteredReleaseNode, confirmReleaseRecipient, previousStackDeclaration, registeredStackAtCommit, remoteReleaseSourceKey, remoteReleaseSourcePrefix, type ReleaseRecipient } from '../release/remote-source.js';
 import { accountsForPartialStart, confirmsRelease, launchConfirmation, deploymentApplications, planApplicationChange,
@@ -201,7 +202,7 @@ import { redactDiagnosticText } from '@omnitron-dev/titan/diagnostics';
 import { COMPILED_MIGRATION_ENTRY, localMigrationTargets, requestedMigrations, migrationDatabaseEnvironment, migrationOwners, validateMigrationDestinations, validateMigrationOwners, orderMigrationPlacements, type MigrationRequiredFiles, type VerifyMigrationEntries } from './migration-target.js';
 import { expandServiceDeclarations, normalizeInfraConfig } from '../infrastructure/config-normalizer.js';
 import { createDefaultRegistry } from '../infrastructure/presets/index.js';
-import type { LoadedRelease } from '../release/load.js';
+import { releasesRoot, retiredArtifacts, type LoadedRelease } from '../release/load.js';
 import { readArchiveInfrastructure } from '../release/infrastructure.js';
 import { releaseArtifactOrigins, requestOnlyArtifactOrigins } from '../release/origin.js';
 import type { DeclaredConfig } from '../project/declared-config.js';
@@ -5816,7 +5817,7 @@ export class ProjectService extends EventEmitter {
   /** In-process only. Hold the same SQLite writer as stop, selection,
    * preparation and handoff for the final synchronous retirement. */
   withUnreferencedRelease<T>(event: ConfirmedRelease, candidate: { id: string; digest: string },
-    commit: () => T): T | undefined {
+    commit: (upload?: string) => T): T | undefined {
     const db = this.daemonStateStore.initSync();
     if (db.inTransaction) return undefined;
     return db.transaction(() => {
@@ -5832,8 +5833,60 @@ export class ProjectService extends EventEmitter {
           op?.phase !== 'confirmed' || op.nodeId !== live.selected.nodeId || op.review !== review || op.release !== release ||
           op.manifestSha256 !== manifestSha256 ||
           !op.rollbackRelease || op.error || op.startRefusal || [release, op.rollbackRelease].includes(candidate.id)) return undefined;
-      return unreferencedArchive(db, event, candidate, live) ? commit() : undefined;
+      const proof = unreferencedArchive(db, event, candidate, live);
+      return proof ? commit(proof.upload) : undefined;
     }).immediate();
+  }
+
+  /** Only after physical retirement and audit on the publishing controller.
+   * Revalidate the consumed Files grant again as the pinned peer is acquired. */
+  async notifyArchiveRetirement(event: ConfirmedRelease, candidate: { id: string; digest: string }, upload: string) {
+    const read = () => this.withUnreferencedRelease(event, candidate, current => {
+      const live = this.placement(event.project, event.stack), selected = live?.selected;
+      const [node] = live?.sourceStop.nodes ?? [];
+      if (current !== upload || !selected || !live?.confirmation || live.sourceStop.nodes.length !== 1 ||
+          node?.nodeId !== selected.nodeId || node.outcome !== 'stopped' || !node.operationId || !node.definition ||
+          !node.execution || this.registeredRemoteScope(event.project, event.stack).fingerprint !== live.registration ||
+          process.env['OMNITRON_RELEASES_DIR'] !== undefined) return undefined;
+      const stop = this.daemonStateStore.kvGetSync<StackStopProgress>('stack:' + stackExecutionKey(event) + ':last-stop', { strict: true });
+      const rollback = this.deploymentProgress(event.project, event.stack, live, stop)?.rollbackRelease;
+      if (!rollback || rollback === candidate.id) return undefined;
+      const source = path.join(releasesRoot(), candidate.id), history = path.join(source, retiredArtifacts);
+      if (fs.lstatSync(path.join(source, 'artifacts'), { throwIfNoEntry: false }) ||
+          !fs.lstatSync(history, { throwIfNoEntry: false })?.isDirectory() ||
+          fs.realpathSync.native(history) !== history || fs.readdirSync(history).length) return undefined;
+      const target = this.placementRecipient(selected.nodeId, selected);
+      return { target, nodeId: selected.nodeId, notice: {
+        event, upload, digest: candidate.digest, rollback, stop: node.operationId, definition: node.definition,
+        revision: node.execution.revision, apps: live.confirmation.apps.map(({ handle, generation, pid }) => ({ handle, generation, pid })),
+      } satisfies ArchiveNotice };
+    });
+    const issued = read();
+    if (!issued) return false;
+    const { target, nodeId, notice } = issued;
+    const rpc = this.getSlaveConnector().pinnedService(target.host, target.port, nodeId, target.managementIdentity, 'OmnitronFileNode');
+    return await rpc('confirmArchiveRetirement', notice, async () => {
+      if (!isDeepStrictEqual(issued, read())) throw Error('Release retirement ownership changed');
+    }) === true;
+  }
+
+  async confirmArchiveRetirement(notice: ArchiveNotice, guard: (root: string, release: string) => string,
+    confirmOwner: () => Promise<void>) {
+    return retainRecipientArchive(notice, this.daemonStateStore, this.orchestrator, confirmOwner, (root, release) => {
+      const peer = guard(root, release);
+      this.captureRecoveryState();
+      this.nodeStackStop.assertMutable();
+      if (this.clusterStop || this.activeReleasePreparationCount || this.handingOff || this.installedResume?.busy || this.coordinatingResume)
+        throw Error('The receiver is not idle');
+      const { project, stack } = notice.event;
+      const config = this.getLoadedConfig(project), registration = this.registry.get(project);
+      const allocation = config && this.resolveStacks(config, project)[NODE_STACK];
+      if (!config || !registration || !allocation || allocation.type !== 'local' || allocation.installedHandoff ||
+          allocation.infrastructureOwnership !== 'controller' || !isDeepStrictEqual(allocation.managedOrigin, { project, stack }))
+        throw Error('Expected a controller-owned application allocation');
+      return { peer, registration: registration.registeredAt, runtime: { project, stack: NODE_STACK },
+        stopped: this.nodeStackStop.archiveStop({ project, stack }) };
+    });
   }
 
   private async runReviewedHandoff(scope: StackExecutionScope, release: string, digest: string, dispatch?: DeploymentDispatch): Promise<IStackInfo> {
@@ -6178,7 +6231,6 @@ export class ProjectService extends EventEmitter {
 
   /** Where releases are kept on this master — `~/.omnitron/releases`. */
   private async releaseStore(): Promise<string> {
-    const { releasesRoot } = await import('../release/load.js');
     return releasesRoot();
   }
 

@@ -1,7 +1,7 @@
 /**
  * Automatic retention is deliberately narrower than reviewed release prune.
  * Keep evidence, workspaces and every unresolved owner. Retire only verified
- * application archives in the confirming controller's physical store.
+ * application archives in the confirming owner's physical store.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -61,7 +61,7 @@ function pin(file: string, directory = false) {
   if (fs.realpathSync.native(file) !== file || !process.getuid || stat.uid !== BigInt(process.getuid()) ||
       (stat.mode & 0o022n) || (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n))
     throw Error('Release retention requires an owned physical store');
-  return { dev: stat.dev, ino: stat.ino, changed: stat.ctimeNs, size: stat.size };
+  return { dev: stat.dev, ino: stat.ino, changed: stat.ctimeNs, modified: stat.mtimeNs, size: stat.size };
 }
 
 function inventory(root: string): Entry[] {
@@ -109,8 +109,9 @@ function snapshot(root: string, entry: Entry, retired = false) {
 /** One atomic retirement before freeing payloads. A crash or unlink failure
  * leaves evidence and any remaining files out of the deployable namespace.
  * Never recursively remove a directory or follow a manifest-supplied path. */
-function retire(root: string, entry: Entry, expected: ReturnType<typeof snapshot>) {
+function retire(root: string, entry: Entry, expected: ReturnType<typeof snapshot>, checkRollback?: () => void) {
   if (!isDeepStrictEqual(snapshot(root, entry), expected)) throw Error('Release paths changed');
+  checkRollback?.();
   const source = path.join(root, entry.id);
   const history = path.join(source, retiredArtifacts);
   fs.renameSync(path.join(source, 'artifacts'), history);
@@ -120,6 +121,7 @@ function retire(root: string, entry: Entry, expected: ReturnType<typeof snapshot
       moved.directory.dev !== expected.directory.dev || moved.directory.ino !== expected.directory.ino ||
       !isDeepStrictEqual(moved.manifest, expected.manifest) || !isDeepStrictEqual(moved.statics, expected.statics) ||
       !isDeepStrictEqual(moved.files, expected.files)) throw Error('Retired release identity changed');
+  checkRollback?.();
   for (const { name, identity } of moved.files) {
     const archive = path.join(history, name);
     if (!isDeepStrictEqual(pin(archive), identity)) throw Error('Retired archive changed');
@@ -131,23 +133,38 @@ function retire(root: string, entry: Entry, expected: ReturnType<typeof snapshot
 /** Authority must run the final comparison and file operation synchronously
  * under the state writer lock. Hashing never runs inside that transaction. */
 export async function retainConfirmedRelease(event: ConfirmedRelease, root: string, authority: {
+  /** The recipient's independently observed launch before its completed stop. */
+  rollback?: Candidate;
   protectedIds(): Promise<readonly string[]>;
-  withOwnership<T>(candidate: Candidate, action: () => T): T | undefined;
+  withOwnership<T>(candidate: Candidate, action: () => T, phase: 'verify' | 'retire'): T | undefined;
   record(candidate: Candidate, history: string): Promise<void>;
 }) {
   const initial = inventory(root);
+  const required = authority.rollback;
+  const rollback = required && initial.find(item => item.id === required.id && item.digest === required.digest);
+  if (required && (!rollback || rollback.retired || !rollback.manifest.artifacts.length ||
+      rollback.manifest.artifactFailures?.length || !rollback.manifest.gates.length ||
+      rollback.manifest.gates.some(gate => gate.status !== 'passed'))) throw Error('Missing confirmed release for rollback');
   const candidates = supersededReleases(event, initial, await authority.protectedIds());
   for (const candidate of candidates) {
+    if (rollback && (candidate.id === rollback.id || candidate.digest === rollback.digest)) continue;
     const entry = initial.find(item => item.id === candidate.id)!;
     if (fs.lstatSync(path.join(root, entry.id, 'src'), { throwIfNoEntry: false })) continue;
-    if (!authority.withOwnership(candidate, () => true)) continue;
+    if (!authority.withOwnership(candidate, () => true, 'verify')) continue;
     const expected = snapshot(root, entry);
-    const verified = await loadRelease(entry.id, root);
-    if (verified.manifestSha256 !== candidate.digest) throw Error('Release changed during verification');
+    // Pin both inventories before yielding. Stream every declared payload
+    // outside the writer, then compare the exact files inside it.
+    const backup = rollback && snapshot(root, rollback);
+    for (const item of rollback ? [entry, rollback] : [entry]) {
+      const verified = await loadRelease(item.id, root);
+      if (verified.manifestSha256 !== item.digest) throw Error('Release changed during verification');
+    }
     const protect = await authority.protectedIds();
     const fresh = inventory(root);
     if (!supersededReleases(event, fresh, protect).some(item => isDeepStrictEqual(item, candidate))) continue;
-    const history = authority.withOwnership(candidate, () => retire(root, entry, expected));
+    const history = authority.withOwnership(candidate, () => retire(root, entry, expected, rollback ? () => {
+      if (!isDeepStrictEqual(snapshot(root, rollback), backup)) throw Error('Rollback paths changed');
+    } : undefined), 'retire');
     if (history) await authority.record(candidate, history);
   }
 }

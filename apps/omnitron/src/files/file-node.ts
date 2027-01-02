@@ -6,6 +6,7 @@ import { OMNITRON_HOME } from '../config/defaults.js';
 import type { ArchiveNode } from './archive-node.js';
 import type { ArchiveWriteState } from './archive-publication.js';
 import { fileNameError } from '../shared/file-policy.js';
+import { isReleaseId, readReleaseId } from '../shared/release-reading.js';
 import { assertStructuralChange, structuralPaths } from './structural-policy.js';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type {
@@ -155,6 +156,16 @@ export class FileNode {
   }
   activeOperationCount(): number {
     return (this.archiveInstance?.activeOperationCount() ?? 0) + this.archiveCommits.size;
+  }
+  /** Rechecked inside the same synchronous writer as the retirement. */
+  allowsRetirement(rootId: string, release: string) {
+    const root = this.rootsById.get(rootId);
+    if (!root || root.readOnly || this.stopped || this.requests || this.locks.size || this.activeOperationCount() ||
+        process.env['OMNITRON_RELEASES_DIR'] !== undefined) return false;
+    const relative = path.relative(root.path, path.join(OMNITRON_HOME, 'releases', release));
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return false;
+    assertStructuralChange(root.path, relative, root.protectedPaths);
+    return true;
   }
   async dispose(): Promise<void> {
     this.stopped = true;
@@ -938,6 +949,20 @@ export class FileNode {
     });
     if (u.archive) await fs.rm(staged + '.tree', { recursive: true, force: true });
     await syncDirectory(path.dirname(staged));
+    // Preserve only the private physical identity of an acknowledged mesh
+    // publication. Never infer ownership of old directories from their names.
+    const peer = /^(mesh:[a-zA-Z0-9][a-zA-Z0-9._-]{0,143}):./.exec(u.actor)?.[1];
+    const release = u.archive?.manifest.rootName;
+    if (peer && u.state === 'complete' && u.publication === 'complete' && isReleaseId(release) &&
+        readReleaseId(release).projectCommit && u.archive?.directories &&
+        process.env['OMNITRON_RELEASES_DIR'] === undefined &&
+        path.join(this.rootsById.get(u.rootId)!.path, u.path) === path.join(OMNITRON_HOME, 'releases', release)) {
+      const directory = u.archive.directories[''], artifacts = u.archive.directories['artifacts'];
+      const manifest = u.archive.manifest.entries.find(item => item.kind === 'file' && item.path === release + '/manifest.json');
+      const key = 'files:release-ack:' + id;
+      if (directory && artifacts && manifest?.sha256 && !this.store.kvGetSync(key, { strict: true }))
+        this.store.kvSetSync(key, { peer, rootId: u.rootId, release, digest: manifest.sha256, directory, artifacts });
+    }
     this.store.kvSetSync(
       'files:uploads:index',
       this.index('uploads').filter((key) => key !== id)

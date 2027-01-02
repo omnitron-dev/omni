@@ -101,8 +101,40 @@ function fixture(withModule = true) {
     expect(db.isTransaction).toBe(true);
     return 'eligible';
   });
-  return { db, root, rows, get, put, old, previous, anchor, live, snapshot, tryRetire };
+  return { db, root, rows, get, put, old, previous, anchor, live, snapshot, tryRetire, service, event };
 }
+
+it('pins the consumed upload and its serving placement again at mesh dispatch', async () => {
+  const { root, old, previous, live, get, put, service, event } = fixture();
+  const upload = randomUUID(), key = 'files:job:' + old.transfer, job = get(key);
+  const stop = randomUUID(), definition = sha('definition'), execution = { project: scope.project, stack: 'deployed', revision: 3 };
+  const apps = [{ handle: 'alias/deployed/alpha', generation: randomUUID(), pid: 1234 }];
+  Object.assign(live.confirmation, { apps });
+  Object.assign(live.sourceStop, { nodes: [{ nodeId, outcome: 'stopped', operationId: stop, definition, execution }] });
+  const send = vi.fn(() => true);
+  let drift = false;
+  const pinnedService = vi.fn(() => async (method: string, notice: unknown, beforeSend: () => Promise<void>) => {
+    if (drift) put(key, { ...job, directoryReceipt: randomUUID() });
+    await beforeSend();
+    expect(method).toBe('confirmArchiveRetirement');
+    expect(notice).toEqual({ event, upload, digest: old.digest, rollback: previous.id, stop, definition, revision: 3, apps });
+    return send();
+  });
+  Object.assign(service, { registeredRemoteScope: () => ({ fingerprint: registration }),
+    placementRecipient: () => ({ host: 'recipient', port: 9700, managementIdentity: 'pinned' }),
+    getSlaveConnector: () => ({ pinnedService }) });
+  expect(await service.notifyArchiveRetirement(event, old, upload)).toBe(false);
+  put(key, { ...job, directoryReceipt: upload });
+  expect(await service.notifyArchiveRetirement(event, old, upload)).toBe(false);
+  fs.mkdirSync(path.join(root, old.id, loader.retiredArtifacts));
+  expect(await service.notifyArchiveRetirement(event, previous, upload)).toBe(false);
+  expect(pinnedService).not.toHaveBeenCalled();
+  expect(await service.notifyArchiveRetirement(event, old, upload)).toBe(true);
+  expect(pinnedService).toHaveBeenCalledWith('recipient', 9700, nodeId, 'pinned', 'OmnitronFileNode');
+  drift = true;
+  await expect(service.notifyArchiveRetirement(event, old, upload)).rejects.toThrow('ownership changed');
+  expect(send).toHaveBeenCalledOnce();
+});
 
 it.each([false, true])('recognizes consumed Files history while preserving the current release and its rollback, module=%s', module => {
   const { snapshot, tryRetire, anchor, previous, old } = fixture(module);

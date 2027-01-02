@@ -5,6 +5,7 @@ import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
 import type { StackExecutionPlan, StackExecutionReceipt, StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { stackExecutionKey } from '../shared/dto/stack-execution.js';
+import { validReleaseConsumer } from '../shared/release-consumer.js';
 import type { StopAudience, StopPermit, StopRecipient } from '../cluster/stop-authority.js';
 
 export interface NodeStackStopRequest extends StackExecutionScope { applications: boolean; audience?: StopAudience; keepInfrastructure?: boolean }
@@ -46,6 +47,8 @@ export type NodeStackStopInventory = Omit<NodeStackStopPlan, 'expiresAt' | 'oper
 };
 interface StopRecord {
   plan: NodeStackStopPlan;
+  /** Private retention pin. Never used to authorize a start or an installed rollback. */
+  archiveRollback?: { id: string; manifestSha256: string };
   phase: 'prepared' | 'applying' | 'failed' | 'stopped';
   receipt?: NodeStackStopReceipt;
   provisioned?: ProvisionedPlacement;
@@ -59,7 +62,7 @@ export interface NodeStopDefinition {
   installed?: { registration: StackExecutionScope; plan: StackExecutionPlan };
 }
 interface StackStopPorts {
-  execution: Pick<OrchestratorControl, 'inspectStackExecution' | 'stopStackExecution'>;
+  execution: Pick<OrchestratorControl, 'inspectStackExecution' | 'stopStackExecution'> & Partial<Pick<OrchestratorControl, 'list'>>;
   /** Fails closed for unbound legacy app allocations. Never guesses ownership. */
   definition(scope: NodeStackStopRequest, cached?: boolean): Promise<NodeStopDefinition>;
   containers(scope: StackExecutionScope): Promise<Array<{ id: string; name: string }>>;
@@ -169,6 +172,33 @@ export class NodeStackStop {
       throw new Error('Resume requires a completed, signed stop for this application allocation');
     }
     return { plan: record.plan, receipt: record.receipt };
+  }
+
+  archiveStop(scope: StackExecutionScope) {
+    const record = this.records()[stackExecutionKey(scope)];
+    if (record?.phase === 'stopped' && !record.suspended && !record.error && record.archiveRollback && record.receipt)
+      return { plan: record.plan, receipt: record.receipt, rollback: record.archiveRollback };
+    return undefined;
+  }
+
+  /** Observe the old launches while their handles still exist. The stop
+   * itself checks these exact generations. Missing evidence only defers GC. */
+  private priorRelease(plan: StackExecutionPlan | null) {
+    if (!plan?.apps.length || plan.phase !== 'running') return undefined;
+    try {
+      const rows = this.ports.execution.list?.();
+      let prior: StopRecord['archiveRollback'];
+      for (const { name, generation } of plan.apps) {
+        const row = rows?.find(item => item.name === name), release = row?.release;
+        if (!generation || row?.generation !== generation || row.status !== 'online' || release?.state !== 'confirmed' ||
+            release.basis !== 'verified-launch' || release.launchId !== generation ||
+            (release.consumer && !validReleaseConsumer(release.consumer, name))) return undefined;
+        const selected = release.consumer ?? release;
+        if (prior && (prior.id !== selected.releaseId || prior.manifestSha256 !== selected.manifestSha256)) return undefined;
+        prior = { id: selected.releaseId, manifestSha256: selected.manifestSha256 };
+      }
+      return prior;
+    } catch { return undefined; }
   }
 
   /** Read the old launch closures while the original full stop still owns this exact generation. */
@@ -389,6 +419,7 @@ export class NodeStackStop {
       await admit();
       if (registration) this.ports.disableResume(registration, plan.keepInfrastructure);
       if (plan.keepInfrastructure) { await this.ports.holdInfrastructure?.(plan); await checkInventory(); }
+      const archiveRollback = record.phase === 'prepared' && !plan.audience && this.priorRelease(plan.execution);
       const applications = plan.execution
         ? await this.ports.execution.stopStackExecution({ operationId: plan.operationId, plan: plan.execution }) : null;
       // Drain existing reconciliation and remove the desired state before
@@ -415,7 +446,7 @@ export class NodeStackStop {
       this.write(scope, currentRecord => {
         if (currentRecord?.plan.operationId !== plan.operationId) throw new Error('Stop authority changed');
         if (!plan.keepInfrastructure && registration) this.ports.forgetInfrastructureHold(registration);
-        return { plan, phase: 'stopped', receipt };
+        return { plan, phase: 'stopped', receipt, ...(archiveRollback && { archiveRollback }) };
       });
       return receipt;
     } catch (error) {

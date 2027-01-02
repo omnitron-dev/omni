@@ -58,6 +58,8 @@ interface Job {
   view: FileTransfer;
   cursor: number;
   upload?: string;
+  /** Private recipient receipt for a completed one-directory transfer. Never part of the Files view. */
+  directoryReceipt?: string;
   committedBytes: number;
   request?: FileCopyRequest;
   archiveReleased?: boolean;
@@ -680,6 +682,7 @@ export class FilesRpcService implements IOmnitronFilesService {
               job.view.bytes = job.committedBytes;
               job.view.completedFiles += stepFileCount(step);
               receipt = job.upload;
+              if (step.archiveSource?.output === 'directory') job.directoryReceipt = receipt;
               delete job.upload;
             }
             // Persist the next cursor together with completion, not a counter that may be applied twice after a crash.

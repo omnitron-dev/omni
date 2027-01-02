@@ -58,6 +58,7 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
     if (!projects || !audit?.available || releases.activeBuildCount || !privateStore()) return;
     const root = releases.root();
     let history: ReleaseDeploymentDto[] | null = null;
+    let publication: string | undefined;
     const idle = () => privateStore() && audit.available && root === releases.root() && !releases.activeBuildCount &&
       !releases.builds().some(build => build.state === 'running' || build.state === 'queued');
     await retainConfirmedRelease(event, root, {
@@ -69,18 +70,23 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
         if (known.unknown || !idle()) throw Error('Incomplete release retention evidence');
         return known.protect;
       },
-      withOwnership: (candidate, action) => {
+      withOwnership: (candidate, action, phase) => {
         if (!idle()) return undefined;
-        return projects.withUnreferencedRelease(event, candidate, () => {
+        return projects.withUnreferencedRelease(event, candidate, upload => {
           // Re-read all in-memory registrations after the last await too.
           const current = this.deploymentProtection(undefined, history, true);
           if (!idle() || current.unknown || current.protect.includes(candidate.id)) return undefined;
+          if (phase === 'retire') publication = upload;
           return action();
         });
       },
       record: async ({ id, digest }, historyDirectory) => {
         await audit.record({ action: 'release.retention.archived', resourceType: 'release', resourceId: id,
           details: { manifestSha256: digest, history: historyDirectory, review: event.review, successor: event.release } }, true);
+        if (!publication) return;
+        const confirmed = idle() && await projects.notifyArchiveRetirement(event, { id, digest }, publication).catch(() => false);
+        await audit.record({ action: confirmed ? 'release.retention.recipient-archived' : 'release.retention.recipient-deferred',
+          resourceType: 'release', resourceId: id, details: { manifestSha256: digest, review: event.review } }, true);
       },
     });
   }

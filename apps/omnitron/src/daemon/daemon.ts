@@ -1765,7 +1765,19 @@ export class OmnitronDaemon {
       },
     )));
     const fileNode = this.fileNode = new FileNode(configuredFileRoots(dc.files), fileState);
-    await this.app.netron.peer.exposeService(new FileNodeRpcService(fileNode));
+    await this.app.netron.peer.exposeService(new FileNodeRpcService(fileNode, isSlave ? async (notice, guard) => {
+      const execution = this.execution, before = execution?.state();
+      if (!execution || !before) return false;
+      const grant = { ownerId: before.owner.id, controllerId: execution.controllerId, epoch: before.epoch };
+      return projectService.confirmArchiveRetirement(notice, (root, release) => {
+        this.assertStorageReady();
+        const live = execution.state();
+        if (this.backupWindow?.active || this.rollbackHold || this.execution !== execution ||
+            live?.phase !== 'active' || live.connection.status !== 'connected' ||
+            live.owner.id !== grant.ownerId || live.epoch !== grant.epoch) throw Error('Receiver ownership changed');
+        return guard(root, release);
+      }, async () => { await execution.controlledOwnerSnapshot(grant); });
+    } : undefined));
 
     // Every node answers the same diagnostic contract. Workers use the durable
     // Sync outbox; absence of the controller's local relay is not a broken RPC.

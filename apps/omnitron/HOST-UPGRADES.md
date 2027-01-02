@@ -1995,6 +1995,21 @@ manifest and preparation logs stay at their original paths. If removal is
 interrupted, the detached directory stays unavailable for deployment.
 This procedure leaves deployed application directories on workers intact.
 
+For a single managed allocation, a controller that retires a consumed Files
+publication can notify its enrolled worker after recording the retirement.
+The worker must have recorded that exact private Files upload and the prior
+launch at its own completed stop. It rechecks the publisher, active owner,
+running revision, application generations, local references and five-build floor.
+It verifies all archives needed for rollback against the prior manifest and
+checks their file identities again under the local writer before removal.
+Only that publication's verified application archives in the private
+`releases` store qualify. Existing deliveries without a receipt, handoffs,
+shared stores, incomplete operations and changed ownership stay untouched.
+The controller records `release.retention.recipient-archived` on confirmation
+or `release.retention.recipient-deferred` on a busy publisher or an uncertain reply. Check the
+worker's inventory before counting space reclaimed. Never repeat deployment
+to obtain a cleanup acknowledgment.
+
 A Linux receiver with the retention capability can discard the preceding
 upload after both ordinary installations have been verified. It keeps the
 installed copies, the verifier and the evidence for rollback. A timeout or

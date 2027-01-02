@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.49] - 2027-01-02
+
 ### Added
 
 - Installed workers can inspect a private group of rootless Docker services through `RUNTIME_CONTEXT.observeInternalGroup`. The execution owner verifies the initial containers, commands, dedicated volumes and loopback listeners. The stack can require an optional service, limit port publication and select strict authenticated probes.

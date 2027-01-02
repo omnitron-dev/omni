@@ -133,6 +133,188 @@ for (const format of ['sha1', 'sha256']) test('stops at a clean docs commit befo
   await checkConsumerWorktrees([stack]);
 });
 
+async function approvedStop(t, format = 'sha1') {
+  const fixtureRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'local-auto-approval-')));
+  t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
+  const root = path.join(fixtureRoot, 'checkout'), registeredPath = path.join(fixtureRoot, 'linked');
+  await fs.mkdir(root);
+  await fs.symlink(root, registeredPath, 'dir');
+  const git = async (...args) => (await promisify(execFile)('git', args, { cwd: root })).stdout.trim();
+  const commit = async text => {
+    await fs.writeFile(path.join(root, 'notes'), text);
+    await git('add', 'notes');
+    await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+      'commit', '--no-gpg-sign', '-qm', text);
+    return { revision: await git('rev-parse', 'HEAD'), tree: await git('rev-parse', 'HEAD^{tree}') };
+  };
+  await git('init', '-q', '--object-format=' + format);
+  await fs.writeFile(path.join(root, '.gitignore'), 'nested\n');
+  await git('add', '.gitignore');
+  const original = await commit('old'), current = await commit('new');
+  const f = fixture({ registry: true, mixed: true });
+  const { previous, input, review, accepted } = f;
+  const ownerId = '40007de3-96d1-47b9-8f16-9e967ab5ff93';
+  previous.acceptance.ownerId = input.plan.before.ownerId = ownerId;
+  for (const [receipt, pins, approval] of [[previous, original, id('d')], [input, current, id('e')]]) {
+    const stack = receipt.plan.stacks[0];
+    stack.path = registeredPath;
+    stack.apps[0].name = 'api';
+    Object.assign(stack.registrySdk, { root, registeredPath, ...pins,
+      scopedReview: { startReview: stack.startReview, digest: approval } });
+    receipt.digest = digest(receipt.plan);
+    (receipt === previous ? previous : accepted).acceptance.stacks[0] = structuredClone(stack);
+  }
+  accepted.digest = input.digest;
+  const { scopedReview, ...registrySdk } = structuredClone(input.plan.stacks[0].registrySdk);
+  const status = { mode: 'registry', projectCommit: current.revision, frameworkCommit: sdk.framework,
+    release: { sha256: sdk.release }, verifiedImports: sdk.imports,
+    transition: { phase: 'committed', id: sdk.transition, review: sdk.review, launch: {
+      stop: '8524f073-c719-4cd7-84e6-14bfbf2ad0b7', digest: id('1'), scope: { project: 'demo', stack: 'dev' },
+      target: { project: 'demo', stack: 'dev', workingTree: true, infrastructure: 'preserve' } } },
+    refresh: { stack: 'demo/dev', confirmed: ['api'], inactive: [], unaffected: [], optedOut: [],
+      evidence: { kind: 'stack-reattest', ownerId, epoch: 2, registrySdk, review: scopedReview.digest, updates: [previous.digest] } } };
+  const reads = [];
+  review.root = fixtureRoot;
+  review.run = async (cwd, program, args, options) => {
+    assert.deepEqual(options.env, controllerEnvironment());
+    if (program === 'git') {
+      assert.equal(cwd, root);
+      return git(...args);
+    }
+    assert.equal(program, 'omnitron');
+    assert.equal(cwd, fixtureRoot);
+    assert.deepEqual(args, ['--json', 'sdk', 'status', '--project-dir', root, '--stack', 'dev']);
+    reads.push(args);
+    return JSON.stringify({ ok: true, data: status });
+  };
+  return { ...f, reads, status, root, registeredPath };
+}
+
+for (const format of ['sha1', 'sha256']) test('admits an independently accepted stop for a linked checkout (' + format + ')', async t => {
+  const { previous, input, review, calls, reads } = await approvedStop(t, format);
+  const baseline = structuredClone(previous);
+  assert.throws(() => automaticReview(previous, input, revision), /scopedReview/);
+  assert.equal((await synchronizeDevelopment({ ...review, dryRun: true })).digest, input.digest);
+  assert.equal(reads.length, 1);
+  assert.deepEqual(calls, [{ status: true }, {}]);
+  calls.length = 0;
+  assert.equal((await synchronizeDevelopment(review)).state, 'accepted');
+  assert.equal(reads.length, 3);
+  assert.deepEqual(previous, baseline);
+  assert.deepEqual(calls.filter(call => call.review), [{ review: input.digest }]);
+});
+
+test('a scoped digest cannot be carried over a changed commit or stop during preparation', () => {
+  const { previous, input } = fixture({ registry: true });
+  const stack = previous.plan.stacks[0];
+  stack.registrySdk.scopedReview = { startReview: stack.startReview, digest: id('d') };
+  previous.acceptance.stacks[0] = structuredClone(stack);
+  previous.digest = digest(previous.plan);
+  const candidate = input.plan.stacks[0];
+  const { revision: changed, tree, stop } = candidate.registrySdk;
+  for (const edit of [{ revision: changed, tree }, { stop }, {}]) {
+    candidate.registrySdk = { ...stack.registrySdk, ...edit };
+    input.digest = digest(input.plan);
+    if (Object.keys(edit).length)
+      assert.throws(() => automaticReview(previous, input, revision), /retained scopedReview binding/);
+    else assert.equal(automaticReview(previous, input, revision).digest, input.digest);
+  }
+});
+
+test('a clean HEAD and a candidate pin never replace the original owner and stop approval', async t => {
+  const { review, calls, status, previous } = await approvedStop(t);
+  const saved = structuredClone(status);
+  for (const change of [
+    s => { s.mode = 'development'; },
+    s => { s.transition.phase = 'preparing'; },
+    s => { s.transition.launch.target.infrastructure = 'reconcile'; },
+    s => { s.transition.launch.scope.stack = 'other'; },
+    s => { s.transition.launch.stop = s.refresh.evidence.registrySdk.stop; },
+    s => { s.transition.launch.digest = previous.plan.stacks[0].startReview; },
+    s => { s.refresh.stack = 'elsewhere/dev'; },
+    s => { s.refresh.unconfirmed = ['api']; },
+    s => { s.refresh.confirmed = ['other']; },
+    s => { s.refresh.evidence.kind = 'local-sync'; },
+    s => { s.refresh.evidence.ownerId = '00000000-0000-4000-a000-000000000001'; },
+    s => { s.refresh.evidence.updates = [id('c')]; },
+    s => { s.refresh.evidence.review = id('d'); },
+    s => { s.refresh.evidence.registrySdk.stop = previous.plan.stacks[0].registrySdk.stop; },
+    s => { s.refresh.evidence.registrySdk.inputs = id('0'); },
+    s => { s.refresh.evidence.registrySdk.tree = '5'.repeat(40); },
+    s => { s.refresh.evidence.registrySdk.registeredPath = s.refresh.evidence.registrySdk.root; },
+    s => { delete s.refresh.evidence; },
+  ]) {
+    Object.assign(status, structuredClone(saved));
+    change(status);
+    await assert.rejects(synchronizeDevelopment(review), /scopedReview for demo\/dev/);
+  }
+  assert.ok(calls.every(call => call.status));
+});
+
+test('an accepted checkout cannot replace the planned digest, launch or watches', async t => {
+  const { review, calls, input } = await approvedStop(t);
+  const plan = structuredClone(input.plan);
+  for (const change of [
+    s => { s.registrySdk.scopedReview.digest = id('1'); },
+    s => { s.registrySdk.revision = '1'.repeat(40); },
+    s => { s.registrySdk.stop = sdk.stop; },
+    s => { s.apps[0].name = 'replacement'; },
+    s => { s.startReview = s.infrastructureReview = id('3'); },
+    () => { input.plan.watches = []; },
+  ]) {
+    input.plan = structuredClone(plan);
+    change(input.plan.stacks[0]);
+    input.digest = digest(input.plan);
+    await assert.rejects(synchronizeDevelopment(review), /Automatic review stopped/);
+  }
+  assert.ok(!calls.some(call => call.review));
+});
+
+test('rejects changed static inputs, dirty projects and a redirected nested configuration before preparation', async t => {
+  const { review, previous, reads, calls, root, registeredPath, status } = await approvedStop(t);
+  const stack = previous.plan.stacks[0];
+  status.refresh.evidence.registrySdk.lock = id('0');
+  await assert.rejects(synchronizeDevelopment(review), /scopedReview/);
+  status.refresh.evidence.registrySdk.lock = sdk.lock;
+  await fs.writeFile(path.join(root, 'notes'), 'unfinished edit');
+  await assert.rejects(synchronizeDevelopment(review), /uncommitted changes/);
+  await fs.writeFile(path.join(root, 'notes'), 'new');
+  stack.path = path.join(registeredPath, 'nested');
+  await fs.symlink(review.root, path.join(root, 'nested'), 'dir');
+  previous.digest = digest(previous.plan);
+  status.refresh.evidence.updates = [previous.digest];
+  await assert.rejects(synchronizeDevelopment(review), /scopedReview/);
+  assert.equal(reads.length, 1);
+  assert.ok(calls.every(call => call.status));
+});
+
+for (const mode of ['approval', 'owner', 'dirty', 'alias', 'unavailable']) {
+  test('rechecks independent admission before dispatch on changed ' + mode, async t => {
+    const { review, calls, status, root, registeredPath } = await approvedStop(t);
+    const sync = review.sync;
+    review.sync = async args => {
+      const result = await sync(args);
+      if (args.journal) {
+        if (mode === 'approval') status.refresh.evidence.review = id('f');
+        if (mode === 'owner') status.refresh.evidence.epoch++;
+        if (mode === 'dirty') await fs.writeFile(path.join(root, 'private-file'), 'private contents');
+        if (mode === 'alias') {
+          await fs.unlink(registeredPath);
+          await fs.symlink(review.root, registeredPath, 'dir');
+        }
+        if (mode === 'unavailable') review.run = async () => { throw Error('private detail'); };
+      }
+      return result;
+    };
+    await assert.rejects(synchronizeDevelopment(review), error => {
+      assert.match(error.message, /scopedReview|registry SDK launch approvals/);
+      assert.doesNotMatch(error.message, /private|local-auto-approval|[a-f0-9]{64}/);
+      return true;
+    });
+    assert.ok(!calls.some(call => call.review));
+  });
+}
+
 test('one clean HEAD per shared root, each scoped revision checked independently without exposing Git output', async () => {
   const { previous } = fixture({ registry: true });
   const stack = previous.plan.stacks[0], root = await fs.realpath(os.tmpdir());

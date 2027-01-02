@@ -1845,11 +1845,17 @@ unpinned run reports the blockage immediately. A read failure, changed
 registration or changed producer stops the wait. Once the projects are clean,
 the command checks the accepted receipt and the worktrees again before the
 full native review. It never repeats activation to resolve a lost reply.
-When a stack has an accepted `scopedReview`, its launch approval binds the
-exact project commit to the retained stop. Even a documentation-only commit
-requires manual review. The command names the affected stack and stops
-before building. Inspect `pnpm exec xec update local-sync --status` and
-review the stack launch. A watch event cannot renew that approval.
+An accepted `scopedReview` binds the exact project commit to a retained
+stop. Even a documentation-only change needs review. If the same owner has
+already accepted a separate stack reattestation for the new clean commit
+and a fresh keep/preserve stop and start, `local-auto` checks it through
+`omnitron --json sdk status --project-dir <root> --stack <stack>` before
+preparation and again before activation. It requires the same prior platform
+receipt, registration, SDK installation, static inputs and launch parameters.
+The new native plan must match that approval exactly. A saved file alone,
+a watch restart or a checkout-only review cannot authorize this change.
+If the check fails, inspect `pnpm exec xec update local-sync --status` and
+review the named stack manually.
 Independent builds can still use `local-stage`.
 The previous receipt must be accepted and include Console. Only healthy
 working trees with identical launch reviews, infrastructure, watches and

@@ -7,7 +7,7 @@ import { releaseCommand } from '@xec-sh/ops/release';
 import { physicalCache } from './local-runtime-cleanup.js';
 import { locateQualifiedLocalRuntime } from './qualification.mjs';
 import { developmentCacheDirectory } from '../apps/omnitron/bin/sdk-transition.js';
-import { sameConsumerFormat } from '../apps/omnitron/bin/sdk-git.js';
+import { consumerCommit, sameConsumerFormat } from '../apps/omnitron/bin/sdk-git.js';
 import { sourceRenewalBase } from '../apps/omnitron/bin/source-renewal.js';
 import { saveEvidence } from './evidence.js';
 import { controllerEnvironment } from './controller-cli.js';
@@ -134,6 +134,10 @@ export function acceptedDevelopment(receipt, expected) {
 }
 
 export function automaticReview(previous, prepared, revision) {
+  return compareReview(previous, prepared, revision, []);
+}
+
+function compareReview(previous, prepared, revision, approvals) {
   const { plan, digest: id } = prepared ?? {};
   if (!plan || prepared.protocol !== 1 || digest(plan) !== id || !hash(plan.target?.artifact) ||
       !sha(revision) || plan.target.commit !== revision || prepared.phase || plan.target.artifact === previous.plan.target.artifact)
@@ -148,9 +152,21 @@ export function automaticReview(previous, prepared, revision) {
       before.ownerId !== previous.acceptance.ownerId || plan.consolePublication?.containerId !== previous.acceptance.console.containerId)
     throw Error('The running installation differs from the accepted return point');
   const old = scope(previous.plan), next = scope(plan, previous.plan);
+  // Only substitute the independent approval digest in the comparison
+  // projection. Launch, watches, alias and all other scope checks still apply.
+  for (const { index, binding } of approvals) {
+    const applications = stack => new Map(stack.apps.map(app => [app.handleKey, app.name]));
+    same(plan.stacks[index]?.registrySdk, binding, 'independently approved registry SDK');
+    same(applications(plan.stacks[index]), applications(previous.plan.stacks[index]), 'approved stack applications');
+    old.stacks[index].registrySdk.scopedReview = binding.scopedReview;
+  }
   for (const key of Object.keys(old)) same(next[key], old[key], key, () => scopeChange(key, old, next));
   for (const [index, stack] of plan.stacks.entries()) {
     const prior = previous.plan.stacks[index].registrySdk;
+    // A checkout can advance during preparation. A retained scoped digest
+    // cannot attest a different commit or a different preserve stop.
+    if (prior?.scopedReview && prior.scopedReview.digest === stack.registrySdk.scopedReview?.digest)
+      same(stack.registrySdk, prior, 'retained scopedReview binding');
     if (prior) same(prior.revision.length, stack.registrySdk.revision.length, 'registry SDK Git object format');
     if (prior && prior.revision === stack.registrySdk.revision) same(prior.tree, stack.registrySdk.tree, 'registry SDK Git tree');
   }
@@ -238,37 +254,52 @@ class PendingWorktrees extends Error {
   }
 }
 
-// Negative check only. A clean checkout is never evidence for admission.
-// A clean commit may advance an ordinary SDK. A scoped launch approval
-// binds the exact revision to its stop. A new approval would itself change
-// the automatic scope, so report that conflict before building a candidate.
+// The standalone check never treats a clean checkout as approval.
 export async function checkConsumerWorktrees(stacks, run = releaseCommand, signal) {
+  return inspectWorktrees(stacks, run, signal);
+}
+
+function checkoutGit(root, run, signal) {
+  return args => run(root, 'git', ['--no-optional-locks', '--no-replace-objects',
+    '-c', 'core.fsmonitor=false', ...args], { timeoutMs: 15_000, env: controllerEnvironment(), ...(signal && { signal }) });
+}
+
+const worktreeStatus = ['status', '--porcelain=v1', '--untracked-files=normal', '--ignore-submodules=none'];
+const checkoutRevision = ['rev-parse', '--verify', 'HEAD^{commit}'];
+const stackLabel = stack => [stack.project, stack.stack].every(name =>
+  typeof name === 'string' && /^[\w][\w.-]{0,127}$/.test(name)) ? stack.project + '/' + stack.stack : undefined;
+
+async function inspectWorktrees(stacks, run, signal, changed) {
   const results = new Map(), revisions = new Map(), blocked = [];
+  changed?.clear();
   let uncertain = false;
-  for (const stack of stacks) {
+  for (const [index, stack] of stacks.entries()) {
     signal?.throwIfAborted();
     const sdk = registryIdentity(stack);
     if (!sdk) continue;
     const { root, registeredPath } = sdk;
-    const label = stack.project + '/' + stack.stack;
+    const label = stackLabel(stack) ?? 'unnamed stack';
     try {
       if (await realpath(registeredPath) !== root) {
         uncertain = true;
         blocked.push(label + ' (registration changed)');
         continue;
       }
-      const git = args => run(root, 'git', ['--no-optional-locks', '--no-replace-objects',
-        '-c', 'core.fsmonitor=false', ...args], { timeoutMs: 15_000, env: controllerEnvironment(), ...(signal && { signal }) });
+      const git = checkoutGit(root, run, signal);
       if (!results.has(root)) {
-        const status = await git(['status', '--porcelain=v1', '--untracked-files=normal', '--ignore-submodules=none']);
+        const status = await git(worktreeStatus);
         results.set(root, Boolean(status.trim()));
       }
       if (results.get(root)) blocked.push(label + ' (uncommitted changes)');
       else if (sdk.scopedReview) {
-        if (!revisions.has(root)) revisions.set(root, (await git(['rev-parse', '--verify', 'HEAD^{commit}'])).trim());
+        if (!revisions.has(root)) revisions.set(root, (await git(checkoutRevision)).trim());
         const revision = revisions.get(root);
         if (!sameConsumerFormat(revision, stack.registrySdk.revision)) throw Error('Unexpected consumer revision');
         if (revision !== stack.registrySdk.revision) {
+          if (changed) {
+            changed.set(index, revision);
+            continue;
+          }
           uncertain = true;
           blocked.push(label + ' (revision differs from accepted scopedReview. Inspect xec update local-sync --status and review the stack launch manually)');
         }
@@ -281,6 +312,67 @@ export async function checkConsumerWorktrees(stacks, run = releaseCommand, signa
   }
   if (uncertain) throw Error('Automatic update stopped before preparation. Check ' + blocked.join(', '));
   if (blocked.length) throw new PendingWorktrees(blocked.join(', '));
+}
+
+async function checkRegistration(stack) {
+  const { root, registeredPath } = stack.registrySdk;
+  const base = [registeredPath, root].find(parent => stack.path === parent || stack.path.startsWith(parent + path.sep));
+  if (!base || await realpath(registeredPath) !== root || await realpath(root) !== root ||
+      await realpath(stack.path) !== path.join(root, path.relative(base, stack.path))) throw Error();
+}
+
+// A new stop under the accepted owner may already have an independent
+// decision. The installed status reader reopens the original approval and
+// the new one, checking live processes, Git, watches and both SDK checkouts.
+// A preview or a candidate's own registrySdk cannot supply this evidence.
+async function reviewedHandoffs({ root, run, signal }, previous, changed) {
+  const approvals = [];
+  for (const [index, revision] of changed) {
+    signal?.throwIfAborted();
+    const stack = previous.plan.stacks[index];
+    const { scopedReview, ...prior } = stack.registrySdk;
+    const label = stackLabel(stack);
+    try {
+      if (!label || !hash(scopedReview.digest) || !hash(stack.startReview) || stack.startReview !== stack.infrastructureReview ||
+          !isDeepStrictEqual(scopedReview, { digest: scopedReview.digest, startReview: stack.startReview }) ||
+          stack.sourceRenewals !== undefined || !operationId(previous.acceptance.ownerId))
+        throw Error();
+      await checkRegistration(stack);
+      const git = checkoutGit(prior.root, run, signal);
+      const { tree } = await consumerCommit(revision, git);
+      const status = readCommandResult(await run(root, 'omnitron',
+        ['--json', 'sdk', 'status', '--project-dir', prior.root, '--stack', stack.stack],
+        { env: controllerEnvironment(), ...(signal && { signal }), timeoutMs: 30 * 60_000 }), 'sdk status');
+      const { refresh, transition } = status;
+      const proof = refresh?.evidence, stop = proof?.registrySdk?.stop, launch = transition?.launch;
+      const expected = { ...prior, revision, tree, stop };
+      const names = stack.apps.map(app => app.name).sort();
+      if (status.mode !== 'registry' || status.projectCommit !== revision || status.frameworkCommit !== prior.framework ||
+          status.verifiedImports !== prior.imports || status.release?.sha256 !== prior.release ||
+          transition?.phase !== 'committed' || transition.id !== prior.transition || transition.review !== prior.review ||
+          !operationId(launch?.stop) || launch.stop === stop || launch.stop === prior.stop ||
+          !hash(launch.digest) || launch.digest === stack.startReview || !isDeepStrictEqual(launch.scope, stack.runtimeScope) ||
+          !isDeepStrictEqual(launch.target, { project: stack.project, stack: stack.stack, workingTree: true, infrastructure: 'preserve' }) ||
+          !names.length || names.some(name => typeof name !== 'string' || !name) || new Set(names).size !== names.length ||
+          new Set(stack.apps.map(app => app.handleKey)).size !== names.length || !Array.isArray(refresh?.confirmed) ||
+          !isDeepStrictEqual([...refresh.confirmed].sort(), names) ||
+          !isDeepStrictEqual(refresh, { stack: label, confirmed: refresh.confirmed, inactive: [], unaffected: [], optedOut: [], evidence: proof }) ||
+          !operationId(stop) || stop === prior.stop || !hash(proof.review) || proof.review === scopedReview.digest ||
+          !Number.isSafeInteger(proof.epoch) || proof.epoch < 1 ||
+          !isDeepStrictEqual(proof, { kind: 'stack-reattest', ownerId: previous.acceptance.ownerId, epoch: proof.epoch,
+            registrySdk: expected, review: proof.review, updates: [previous.digest] })) throw Error();
+      await checkRegistration(stack);
+      if ((await git(worktreeStatus)).trim() || (await git(checkoutRevision)).trim() !== revision) throw Error();
+      signal?.throwIfAborted();
+      approvals.push({ index, epoch: proof.epoch, binding: { ...expected,
+        scopedReview: { startReview: scopedReview.startReview, digest: proof.review } } });
+    } catch {
+      signal?.throwIfAborted();
+      throw Error('Cannot confirm a new scopedReview for ' + (label ?? 'unnamed stack') +
+        '. Inspect xec update local-sync --status and review the stack launch manually.');
+    }
+  }
+  return approvals;
 }
 
 // Wait only before preparation. The local-auto lock serializes callers,
@@ -332,11 +424,14 @@ export async function synchronizeDevelopment(options) {
     return { state: 'current', commit, digest: previous.digest, live };
   }
   await ancestor(previous.plan.target.commit, commit);
-  const state = await awaitConsumers(options, previous, commit, initial);
+  const changed = new Map();
+  const checks = options.run ? { ...options, checkConsumers: stacks => inspectWorktrees(stacks, options.run, options.signal, changed) } : options;
+  const state = await awaitConsumers(checks, previous, commit, initial);
+  const approvals = await reviewedHandoffs(options, previous, changed);
   const reuse = !dryRun && expected === commit && await canReusePreparation(state, commit, options);
   if (reuse) progress('Reusing prepared local update ' + state.prepared.digest + '. Native apply will recheck it before admission.');
   const candidate = reuse ? state.prepared : await sync({});
-  const review = automaticReview(previous, candidate, commit);
+  const review = compareReview(previous, candidate, commit, approvals);
   if (dryRun) same(await head(), commit, 'source revision');
   progress('Dev restart ' + JSON.stringify(review));
   if (dryRun) return { state: 'reviewed', ...review };
@@ -347,6 +442,10 @@ export async function synchronizeDevelopment(options) {
   acceptedDevelopment(latest.receipt, previous.digest);
   same(latest.prepared?.digest, review.digest, 'prepared plan');
   same(digest(latest.prepared.plan), review.digest, 'prepared content');
+  if (approvals.length) {
+    same(latest.receipt, previous, 'accepted owner receipt');
+    same(await reviewedHandoffs(options, previous, changed), approvals, 'registry SDK launch approvals');
+  }
   same(await head(), commit, 'source revision');
   // Never replay an activation after a lost response. An exact accepted receipt
   // can complete the operation, all other phases require native inspection.
@@ -388,7 +487,7 @@ export async function localAuto(root, values, sync, { run = releaseCommand, onPr
   return withKernelFileLock(file + '.lock', async () => {
     const result = await synchronizeDevelopment({
       root, head, sync, verify, afterAccepted, progress: onProgress, dryRun: values.dryRun, expected: values.commit,
-      signal, checkConsumers: stacks => checkConsumerWorktrees(stacks, run, signal),
+      signal, run,
       lookup: commit => resolveLocalRuntime(base, commit),
       ancestor: (old, commit) => git(['merge-base', '--is-ancestor', old, commit]),
       listStacks: async () => readCommandResult(await run(root, 'omnitron', ['--json', 'stack', 'list'],

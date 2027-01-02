@@ -149,15 +149,28 @@ async function compareCopies({ base, revision, directory, location, artifact, ch
     return results.map(result => result.value);
   };
   signal?.throwIfAborted();
-  const proofs = await both([location, directory].map(async root => {
-    const proof = await inspectRuntimeArtifact(root, artifact);
-    await checkProducer(root, proof.manifest, revision, artifact);
-    return proof;
+  // Both byte audits must finish reading their stamps and seals before
+  // either inspector starts its final freshness walk. Release a waiting
+  // peer on failure too. The enclosing allSettled still rejects the pair.
+  const ready = Promise.withResolvers(), seals = [];
+  const proofs = await both([location, directory].map(async (root, index) => {
+    let manifest;
+    try {
+      const proof = await inspectRuntimeArtifact(root, artifact, undefined, async physical => {
+        if (physical !== root) throw Error('Runtime path changed while comparing copies');
+        const seal = await fs.readFile(path.join(root, 'RUNTIME.json'));
+        manifest = JSON.parse(seal);
+        await checkProducer(root, manifest, revision, artifact);
+        seals[index] = seal;
+        if (seals[0] && seals[1]) ready.resolve();
+        await ready.promise;
+      });
+      if (!isDeepStrictEqual(manifest, proof.manifest)) throw Error('Runtime seal changed during verification');
+      return proof;
+    } finally { ready.resolve(); }
   }));
-  const [saved, copy] = await both([location, directory].map(root => fs.readFile(path.join(root, 'RUNTIME.json'))));
-  if (!saved.equals(copy)) throw Error('Runtime seals differ');
+  if (!seals[0].equals(seals[1])) throw Error('Runtime seals differ');
   if (!status) {
-    await both(proofs.map(proof => proof.assertUnchanged()));
     await ensureMarker(record);
     // A stage can finish before the workspace collector runs. Keep both
     // locks through preflight. A refusal must leave the build copy intact.

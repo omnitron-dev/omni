@@ -1497,6 +1497,58 @@ test('a staged candidate runs subsequent preflights from the verified installati
   assert.deepEqual(await resolveLocalRuntime(cache, commit, instance), { directory: installed, artifact });
 });
 
+test('staged preflight reads both payloads once and fences their stamps before and after launch', finalizationOptions, async t => {
+  const commit = 'a'.repeat(40);
+  const { cache, directory, run } = await finalizationFixture(t, { commit });
+  const instance = path.join(cache, 'independent');
+  await withLocalRuntime(process.cwd(), cache, run, () => {}, async () => 'staged', defer);
+  const { sha256: artifact } = await verifyRuntimeArtifact(directory);
+  const installed = await installFixture(directory, instance, artifact);
+  const files = [installed, directory].map(root => path.join(root, 'packages/0/webapp/dist/BUILD.json'));
+  const names = [0, 0], bytes = [0, 0];
+  for (const [operation, counts] of [['lstat', names], ['open', bytes]]) {
+    const original = fs[operation].bind(fs);
+    t.mock.method(fs, operation, (file, ...args) => {
+      const index = files.indexOf(file);
+      if (index !== -1) counts[index]++;
+      return original(file, ...args);
+    });
+  }
+  const plan = { instance, target: { commit, artifact } };
+  const result = await withLocalRuntime(process.cwd(), cache, run, () => {}, async () => {
+    assert.deepEqual(bytes, [1, 1]);
+    assert.deepEqual(names, [2, 2]); // Inventory, then one full paired freshness check.
+    return { plan };
+  }, { ...defer, instance, prepareInWorkspace: true });
+  assert.deepEqual(result, { plan });
+  assert.deepEqual(bytes, [1, 1]);
+  assert.deepEqual(names, [3, 3]); // Neither proof may outlive its final check.
+});
+
+test('a completed stamp read is still protected during the other copy audit', finalizationOptions, async t => {
+  const commit = 'c'.repeat(40);
+  const { cache, directory, run } = await finalizationFixture(t, { commit });
+  const instance = path.join(cache, 'independent');
+  await withLocalRuntime(process.cwd(), cache, run, () => {}, async () => 'staged', defer);
+  const { sha256: artifact } = await verifyRuntimeArtifact(directory);
+  const installed = await installFixture(directory, instance, artifact);
+  const [first, second] = [installed, directory].map(root => path.join(root, 'packages/0/webapp/dist/BUILD.json'));
+  const readFile = fs.readFile.bind(fs), observed = Promise.withResolvers();
+  t.mock.method(fs, 'readFile', async (file, ...args) => {
+    const data = await readFile(file, ...args);
+    if (file === first) observed.resolve();
+    if (file === second) {
+      await observed.promise;
+      await fs.appendFile(first, ' ');
+    }
+    return data;
+  });
+  await assert.rejects(withLocalRuntime(process.cwd(), cache, run, () => {}, () => assert.fail('changed copy was used'),
+    { ...defer, instance, prepareInWorkspace: true }), /changed after verification/);
+  await assert.rejects(fs.stat(directory + '.installed.json'), { code: 'ENOENT' });
+  await verifyRuntimeArtifact(directory, artifact);
+});
+
 test('staged preflight retains its build on cancellation, marker drift or loss of either proof', finalizationOptions, async t => {
   const commit = 'b'.repeat(40);
   const { cache, directory, run } = await finalizationFixture(t, { commit });

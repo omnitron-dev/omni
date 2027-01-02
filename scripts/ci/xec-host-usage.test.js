@@ -18,6 +18,20 @@ test('host usage measures only allocated root blocks, once and after validating 
   assert.ok(steps[1].timeout > 370_000);
 });
 
+test('capacity checks both fixed paths in a single bounded call without walking any directory', () => {
+  const { steps, triggers } = hostUsage({ nodeId, fingerprint, tree: 'capacity' });
+  assert.deepEqual(triggers, [{ type: 'manual', config: {} }]);
+  assert.equal(steps.length, 2);
+  assert.equal(steps[0].run, 'omnitron node ssh-key --expect ' + fingerprint + ' -- ' + nodeId);
+  assert.deepEqual(steps[1], {
+    name: 'filesystem-capacity', nodeId, dependsOn: [steps[0].name], timeout: 45_000, retries: 0,
+    run: '/usr/bin/timeout -k 5s 25s /usr/bin/df --block-size=1 ' +
+      '--output=source,fstype,size,used,avail,itotal,iavail,target -- / /home',
+  });
+  assert.throws(() => hostUsage({ nodeId, fingerprint, tree: 'capacity /var' }));
+  assert.throws(() => hostUsage({ nodeId, fingerprint: '', tree: 'capacity' }));
+});
+
 test('a node name or malformed pin cannot change the measurement', () => {
   for (const suffix of [' ', '\n', ';', '/']) {
     assert.throws(() => hostUsage({ nodeId: nodeId + suffix, fingerprint }));

@@ -7,6 +7,15 @@ and system installations. All modes leave the receiver running.
 
 ## Measure allocated space before staging
 
+For a quick comparison before or after a transfer, add `--tree capacity`
+to the command below and review the exported manual Pipeline. It queries
+GNU df for available bytes and free inodes on `/` and `/home` in one call
+without traversing directories. Match both requested paths to their actual
+mounts. If they share a filesystem, moving files between them frees no
+blocks there. Separate filesystems can still share physical disks.
+Require a complete successful result. The installer still measures its own
+destinations and accounts for reserved space before staging.
+
 `pnpm exec xec host-usage --node-id "$NODE_ID" --fingerprint "$PIN"`
 exports a manual Pipeline for a registered Linux node. Use the reviewed
 Pipeline check, save, prepare and start flow. The pin check must pass before

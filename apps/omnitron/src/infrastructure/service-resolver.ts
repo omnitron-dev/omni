@@ -19,6 +19,7 @@ import { shellEscape } from '../shared/shell-escape.js';
 import { gatewayStaticLinkName } from '../services/static-carry-forward.js';
 import { CONFIG_ROOT_PREFIX, shippedMountPath } from './shipped-config.js';
 import { bindService, networkVariant } from './service-binding.js';
+import { internalNetworkSpec, validateInternalNetwork } from './internal-network.js';
 import { DEFAULT_PORT_BIND_HOST } from './types.js';
 import { OMNITRON_HOME } from '../config/defaults.js';
 import { consoleContainerName, CONSOLE_INSTANCE_LABEL } from '../webapp/console-container.js';
@@ -471,8 +472,9 @@ export function resolveServiceRequirement(
     // a legitimate reason (host-net for low-latency wallet RPC, isolated
     // network for security boundary, etc.). When unset, applyManagedDefaults
     // stamps in the project-wide bridge.
-    ...(typeof docker.network === 'string' ? { network: docker.network } : {}),
+    ...internalNetworkSpec(docker.network, ownershipLabels),
   });
+  validateInternalNetwork(spec);
   // The content of what it mounts from shipped directories, so a changed
   // script recreates the container — the same reason as the gateway's.
   for (const root of shippedRoots) {

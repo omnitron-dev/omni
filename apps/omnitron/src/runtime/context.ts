@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createToken, type Token } from '@omnitron-dev/titan/nexus';
+import type { InternalGroupObservation } from '../infrastructure/container-runtime.js';
 import { readInstalledReleaseReceipt, validRuntimeOrigin } from '../release/installed-origin.js';
 import { releaseTreeDigest } from '../release/runtime-provenance.js';
 import { releaseNodeOptions, targetRuntime } from '../release/target-runtime.js';
@@ -23,12 +24,23 @@ export interface RuntimeRollback {
   readonly register: (name: string, inspect: () => boolean) => void;
 }
 
+type RuntimeConsumer = Readonly<{ releaseId: string; manifestSha256: string; app: string }>;
+
+/** A point-in-time reading from this worker's execution owner. It grants no control over the group. */
+export interface RuntimeInternalGroupObservation {
+  readonly project: string;
+  readonly stack: string;
+  readonly consumer: RuntimeConsumer;
+  readonly observedAt: string;
+  readonly observation: InternalGroupObservation;
+}
+
 export type InstalledRuntimeContext =
   | Readonly<{
       state: 'verified';
       basis: 'verified-installed-runtime';
       producer: ArtifactIdentity;
-      consumer: Readonly<{ releaseId: string; manifestSha256: string; app: string }>;
+      consumer: RuntimeConsumer;
       entry: Readonly<{ relativeFile: string; mode: 'bootstrap' | 'script' }>;
       payloadSha256: string;
       executableSha256: string;
@@ -39,6 +51,8 @@ export type InstalledRuntimeContext =
       portOffset?: number;
       standby?: RuntimeStandby;
       rollback?: RuntimeRollback;
+      /** Installed bootstrap only. Rejects unless the owner confirms the expected group and consumer afresh. */
+      observeInternalGroup?: (group: string) => Promise<RuntimeInternalGroupObservation>;
     }>
   | Readonly<{
       state: 'unavailable';

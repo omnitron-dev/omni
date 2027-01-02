@@ -31,6 +31,23 @@ function fixture() {
 }
 
 describe('parent process admission', () => {
+  it('keeps the internal service reader at the spawner on every supervised fork', async () => {
+    const { pm, spawn } = fixture();
+    const observeInternalServices = vi.fn(async () => ({}));
+    const supervisor = pm.createSupervisor({ children: [
+      { name: 'single', process: './worker.js', spawnOptions: { observeInternalServices } },
+    ] });
+    cleanup.push(() => supervisor.stop());
+    await supervisor.start();
+    await supervisor.restartChild('single');
+    expect(spawn).toHaveBeenCalledTimes(2);
+    for (const [, options] of spawn.mock.calls) {
+      expect(options.observeInternalServices).toBe(observeInternalServices);
+      expect(options.config).not.toHaveProperty('observeInternalServices');
+    }
+    expect(observeInternalServices).not.toHaveBeenCalled();
+  });
+
   it('awaits approval before registry/events/native spawn and strips the callback from child config', async () => {
     const { pm, spawn } = fixture(); const gate = deferred();
     const announced = vi.fn(); pm.on('process:spawn', announced);

@@ -14,6 +14,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { OutputCapture, type ProcessOutputContext } from './output-capture.js';
+import { bindInternalObserver, isInternalObservationFrame } from './internal-services-ipc.js';
 import net from 'node:net';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { isAlive as isPidAlive } from './liveness.js';
@@ -566,6 +567,7 @@ export class WorkerHandle extends EventEmitter implements IWorkerHandle {
   }
 
   async send(message: any): Promise<void> {
+    if (isInternalObservationFrame(message)) throw Error('Reserved internal observation frame');
     // T#54: the historical implementation guarded only `child.send` —
     // the *existence* of the IPC method, not its readiness. Node's
     // contract is that `child.send(...)` throws synchronously with
@@ -699,6 +701,7 @@ export class WorkerHandle extends EventEmitter implements IWorkerHandle {
       const child = this.worker as ChildProcess;
 
       child.on('message', (data) => {
+        if (isInternalObservationFrame(data)) return;
         if (acceptReady && data && typeof data === 'object' && 'type' in data && data.type === 'ready') {
           this._status = ProcessStatus.RUNNING;
         }
@@ -870,7 +873,7 @@ export class ProcessSpawner implements IProcessSpawner {
    */
   async spawn<T>(
     processPathOrClass: string | (new (...args: any[]) => T),
-    options: ISpawnOptions = {}
+    { observeInternalServices, ...options }: ISpawnOptions = {}
   ): Promise<IWorkerHandle> {
     const processId = options.processId || generateUuidV7();
 
@@ -956,6 +959,7 @@ export class ProcessSpawner implements IProcessSpawner {
       strategy === 'worker' && !sandboxUnimplemented && (!options.execArgv || options.execArgv.length === 0);
 
     let worker: Worker | ChildProcess | undefined;
+    let detachObserver: (() => void) | undefined;
     let netronClient: NetronClient | null = null;
     let actualServiceName = serviceName, actualServiceVersion = serviceVersion;
     let outputHandle: WorkerHandle | undefined;
@@ -984,6 +988,8 @@ export class ProcessSpawner implements IProcessSpawner {
     });
 
     try {
+      if (useWorkerThreads && observeInternalServices)
+        throw Error('Internal service observation requires child isolation');
       if (useWorkerThreads && options.cwd) {
         const [requested, current] = await Promise.all([fs.realpath(options.cwd), fs.realpath(process.cwd())]);
         if (requested !== current) {
@@ -1014,6 +1020,10 @@ export class ProcessSpawner implements IProcessSpawner {
 
       // An early Worker error precedes creation of the handle's lifecycle listener.
       worker.on('error', () => { /* waitForReady/WorkerHandle own the diagnosis */ });
+      // The bootstrap can need this before it announces ready. Keep the same
+      // listener through handoff to WorkerHandle and subsequent operations.
+      if (!useWorkerThreads)
+        detachObserver = bindInternalObserver(worker as ChildProcess, processId, observeInternalServices);
       const stdout = capture.attach(worker.stdout, 'stdout');
       const stderr = capture.attach(worker.stderr, 'stderr');
       options.trackOutput?.(stdout);
@@ -1094,6 +1104,7 @@ export class ProcessSpawner implements IProcessSpawner {
         return handle;
       }
     } catch (error) {
+      detachObserver?.();
       let retained: WorkerHandle | undefined;
       if (worker) {
         let confirmed = false;

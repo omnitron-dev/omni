@@ -39,6 +39,11 @@ export interface IProcessOptions {
    * A rejection prevents this spawn without consuming a native process identity. */
   beforeSpawn?: () => void | Promise<void>;
   /**
+   * Parent-only reader bound to one fork. The parent chooses the scope and
+   * returns a public observation. The child can only ask for a fresh read.
+   */
+  observeInternalServices?: (child: { processId: string; pid: number; signal: AbortSignal }) => Promise<unknown>;
+  /**
    * Total budget for stopping this child, in milliseconds.
    *
    * Spent as a ladder — IPC `shutdown`, then SIGTERM, then SIGKILL — and the

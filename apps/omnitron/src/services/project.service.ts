@@ -55,6 +55,7 @@ import { reviewArtifactVolumeTransition, sameInfrastructureDefinition } from '..
 import type { StopPermit, StopRecipient } from '../cluster/stop-authority.js';
 import type { LeaderElection } from '../cluster/leader-election.js';
 import { inspectStackContainers, removeContainer } from '../infrastructure/container-runtime.js';
+import { internalServicePlan } from '../orchestrator/internal-service-observer.js';
 import { HostIngressService } from '../infrastructure/host-ingress.service.js';
 import { stackExecutionKey, type StackExecutionPlan, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { publicStack } from '../project/public-stack.js';
@@ -9732,8 +9733,21 @@ export class ProjectService extends EventEmitter {
     return (entry: IEcosystemAppEntry): IEcosystemAppEntry => {
       const appConfig = resolvedStack?.appConfigs.get(entry.name);
       const infraEnv = appConfig ? resolvedConfigToEnv(appConfig, entry.name, stackName) : {};
+      if (Object.hasOwn(entry, 'internalServices')) throw Error('Internal service pins cannot be supplied by the project');
+      const execution = { project: projectName, stack: stackName };
+      const origin = stackConfig.managedOrigin ?? execution;
+      let internalServices: IEcosystemAppEntry['internalServices'];
+      const definition = appDefinitions.get(entry.name);
+      if (entry.releaseRoot && entry.bootstrap && definition?.omnitronConfig?.infrastructure) {
+        const hosted = this.hostedInfrastructure();
+        const owner = this.infraManager.getInstance(origin.project, origin.stack) ??
+          (hosted?.representsStack(origin) ? hosted : undefined);
+        internalServices = internalServicePlan(origin, execution, entry.name, definition,
+          bindings?.definition.containers ?? owner?.getDesiredContainers() ?? []);
+      }
       return {
         ...entry,
+        ...(internalServices && { internalServices }),
         name: ProjectService.handleKey(projectName, stackName, entry.name),
         ...(entry.bootstrap && project
           ? { bootstrap: resolveAppPath(project.path, entry, entry.bootstrap) }

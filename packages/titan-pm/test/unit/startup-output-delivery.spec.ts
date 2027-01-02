@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ProcessSpawner } from '../../src/process-spawner.js';
-import type { ILogger } from '../../src/types.js';
+import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import { NetronClient } from '../../src/netron-client.js';
 import type { ProcessOutputContext } from '../../src/output-capture.js';
 
@@ -29,6 +29,37 @@ async function fixture(source: string, thread = false) {
 }
 
 describe('real process output across startup', () => {
+  it('answers on one private fork channel before and after ready without serializing the reader', async () => {
+    const { spawner, file } = await fixture(`
+      const ask = n => process.send({ type: 'omnitron:observe-internal-services', requestId: String(n).repeat(32) });
+      process.on('message', message => {
+        if (message.type === 'shutdown') return process.exit(0);
+        if (message.type === 'again') return ask(2);
+        if (message.type !== 'omnitron:internal-services') return;
+        const n = message.observation?.serial;
+        if (!message.ok || message.requestId !== String(n).repeat(32) ||
+            process.env.TITAN_WORKER_CONTEXT.includes('observeInternalServices')) return process.exit(7);
+        if (n === 1) process.send({ type: 'ready' });
+        else process.send({ type: 'application', serial: n });
+      });
+      ask(1);
+    `);
+    let serial = 0;
+    const observeInternalServices = Object.assign(vi.fn(async () => ({ serial: ++serial })), {
+      toJSON() { throw Error('parent callback reached worker context'); },
+    });
+    const handle = await spawner.spawn(file, { startupTimeout: 3000, observeInternalServices });
+    cleanup.push(() => handle.terminate());
+    const messages: unknown[] = [];
+    handle.onMessage!(value => messages.push(value));
+    expect(observeInternalServices).toHaveBeenCalledOnce();
+    await expect(handle.send!({ type: 'omnitron:internal-services', ok: true })).rejects.toThrow(/reserved/i);
+    await handle.send!({ type: 'again' });
+    await vi.waitFor(() => expect(messages).toEqual([{ type: 'application', serial: 2 }]));
+    expect(observeInternalServices).toHaveBeenCalledTimes(2);
+    expect(observeInternalServices).toHaveBeenCalledWith({ pid: handle.pid, processId: handle.id, signal: expect.any(AbortSignal) });
+  });
+
   it('captures import failure, complete multiline stderr and EOF before rejecting startup', async () => {
     const { spawner, file } = await fixture(`process.stdout.write('before failure\\n');
       process.stderr.write('Error: missing module\\n    at bootstrap\\nlast fragment'); process.exitCode=7;`);

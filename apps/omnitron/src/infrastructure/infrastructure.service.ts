@@ -35,12 +35,14 @@ import { copyInfrastructureDefinition, type InfrastructureDefinition } from './i
 import type { PresetRegistry } from './presets/registry.js';
 import { createDefaultRegistry } from './presets/index.js';
 import { PhantomEndpointJanitor } from './phantom-endpoint-janitor.js';
+import { internalGroups } from './internal-network.js';
 import { inspectExistingInfrastructure, planLegacyContainer, reviewPreservedInventory, preservationFailure, preservationIssues, reviewExistingContainers } from './existing-containers.js';
 import type { ExistingInfrastructureReview } from '../shared/dto/project.js';
 import { LOCAL_INFRA_HOST } from '../shared/local-infra-host.js';
 import {
   isDockerAvailable,
   getContainerState,
+  inspectInternalGroup,
   reviewedContainerState,
   createContainer,
   startContainer,
@@ -316,6 +318,7 @@ export class InfrastructureService {
       }),
     );
 
+    await this.confirmInternalGroups(failedReconciliations);
     // 4. Post-provisioning setup (create databases, buckets, etc.)
     await this.runPresetPostProvisionHooks(undefined, failedReconciliations);
 
@@ -1368,8 +1371,29 @@ export class InfrastructureService {
           error: describeError(error, 0, Object.values(desired.environment)) };
       }
     }
+    await this.confirmInternalGroups();
     this.state.ready = summariseProvisioning(this.desiredContainers, this.state.services).ready;
     this.state.lastReconciled = new Date().toISOString();
+  }
+
+  private async confirmInternalGroups(failures?: Set<string>) {
+    for (const group of internalGroups(this.desiredContainers)) {
+      try {
+        const observation = await inspectInternalGroup(group);
+        for (const entry of observation.containers) {
+          const actual = this.state.services[entry.name];
+          if (actual?.containerId !== entry.id || actual.startedAt !== entry.startedAt ||
+              actual.internalNetwork?.id !== observation.networkId)
+            throw Error('The internal group changed during reconciliation');
+        }
+      } catch {
+        for (const spec of group) {
+          failures?.add(spec.name);
+          this.state.services[spec.name] = { name: spec.name, image: spec.image, status: 'unknown',
+            error: 'Internal bridge membership or loopback reachability could not be verified' };
+        }
+      }
+    }
   }
 
   private async observeServiceHealth(desired: ResolvedContainer): Promise<void> {

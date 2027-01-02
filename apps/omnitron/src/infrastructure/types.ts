@@ -327,6 +327,8 @@ export interface ContainerState {
   app?: string | undefined;
   /** False when a 'running' container is detached from all networks (OrbStack/dockerd restart artifact). */
   networkAttached?: boolean | undefined;
+  /** Observed immutable ID after independent verification of this rootless internal bridge. */
+  internalNetwork?: { group: string; id: string };
 }
 
 export interface InfrastructureState {
@@ -559,6 +561,8 @@ export interface IVolumeMount {
 
 export interface IDockerNetworkConfig {
   name: string;
+  /** Treat name as a stack-local group. Only a dedicated internal rootless bridge is supported. */
+  internal?: true;
   driver?: 'bridge' | 'host' | 'overlay';
   subnet?: string;
   gateway?: string;
@@ -868,4 +872,6 @@ export interface ResolvedContainer {
    * `omni-dev_default`) to sidestep that class of failure.
    */
   network?: string | undefined;
+  /** Explicit group, never inferred from networkMode, a network name or the project's environment. */
+  internalNetwork?: string;
 }

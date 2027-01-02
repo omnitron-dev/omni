@@ -4,7 +4,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { mountSourceMatches, ownedContainerId } from './owned-container.js';
 import { DEFAULT_STARTUP_MS, healthDurationNs as duration, laterContainerStart } from './container-lifecycle.js';
 import { currentInstanceProbe, nativeProbeBlocker, nativeProbeIssue } from '../shared/native-probe.js';
-import { containerObservation, containerResources, containerSpecHash, inspectStackContainerOwnership, startContainer } from './container-runtime.js';
+import { containerObservation, containerResources, containerSpecHash, inspectInternalGroup, inspectStackContainerOwnership, startContainer } from './container-runtime.js';
+import { internalGroups } from './internal-network.js';
 import { DEFAULT_PORT_BIND_HOST, type ContainerState, type InfrastructureState, type ResolvedContainer } from './types.js';
 import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
 import type { ExistingInfrastructureReview } from '../shared/dto/project.js';
@@ -136,7 +137,8 @@ function configurationMismatch(desired: ResolvedContainer, native: Native, image
   const movedHostDatabase = desired.labels['omnitron.internal'] === 'true' && desired.labels['omnitron.service'] === 'omnitron-pg' &&
     namedBridge(runtime.NetworkMode) && namedBridge(network);
   const endpoint = native['NetworkSettings']?.Networks?.[network];
-  if ((runtime.NetworkMode !== network && !movedHostDatabase) || !endpoint ||
+  const declaredMode = desired.internalNetwork ? endpoint?.NetworkID : network;
+  if ((runtime.NetworkMode !== declaredMode && !movedHostDatabase) || !endpoint ||
       (!(lostEndpoint && endpoint.NetworkID === '') && !/^[a-f0-9]{64}$/.test(endpoint.NetworkID ?? '')) ||
       Object.keys(native['NetworkSettings'].Networks).length !== 1) return 'network attachment differs';
   const [restart, attempts] = (desired.restart || 'no').split(':');
@@ -364,6 +366,8 @@ export async function recoverPreservedExit(scope: { project: string; stack: stri
         state.Dead || state.Paused || state.Restarting) return undefined;
     const exited = state.Status === 'exited';
     if (exited) {
+      // A detached endpoint cannot attest an internal bridge for unattended restart.
+      if (declaration.internalNetwork !== undefined) return undefined;
       const finished = state.FinishedAt;
       if (state.Running !== false || started !== previous || state.ExitCode !== 255 ||
           state.OOMKilled !== false || state.Error !== '' || !['unless-stopped', 'always'].includes(declaration.restart) ||
@@ -527,6 +531,16 @@ async function inspectInventory(desired: readonly ResolvedContainer[], probes: E
     resource = undefined;
     stage = 'receipt verification';
     if (review.checks.every(check => check.state === 'pass')) {
+      for (const group of internalGroups(desired)) {
+        stage = 'internal network verification';
+        const proof = await inspectInternalGroup(group);
+        for (const entry of proof.containers) {
+          const observation = state.services[entry.name];
+          if (observation?.containerId !== entry.id || observation.startedAt !== entry.startedAt)
+            throw Error('Internal group changed during inspection');
+          observation.internalNetwork = { group: proof.group, id: proof.networkId };
+        }
+      }
       review.digest = preservationDigest(desired, review);
       if (handoff && review.digest !== handoff.digest && matchesHandoffOrder(desired, handoff, review, observed)) {
         state.ready = true;

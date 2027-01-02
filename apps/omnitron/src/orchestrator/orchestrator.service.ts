@@ -4,6 +4,7 @@ import { assertApplicationInstances } from '../config/define-ecosystem.js';
 import { OWNER_CAPABILITIES } from '../daemon/execution-capabilities.js';
 import { parsePoolScaleRequest, assertPoolScaleTarget } from '../shared/pool-scale.js';
 import { installedEntryRevision, installedExecutable, requireInstalledBinding } from './installed-execution.js';
+import { internalServiceObserver } from './internal-service-observer.js';
 import { topologyRevision } from '../project/topology-plan.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ControllerGrant } from '@omnitron-dev/titan-pm';
@@ -3267,6 +3268,17 @@ export class OrchestratorService extends EventEmitter {
     // One fresh, aligned adapter for every pool and single process in this
     // application generation. Resolve before allocating topology resources.
     const deferred = topology.filter(p => p.activation === 'after-ready');
+    const installed = this.installedLaunches.get(handle);
+    const observeInternalServices = installed && beforeSpawn && entry.internalServices
+      ? internalServiceObserver(entry, installed.binding, () => {
+        const check = this.releaseObservationFence(handle);
+        return () => {
+          check();
+          if (this.installedLaunches.get(handle) !== installed ||
+              installedEntryRevision(handle.entry, config, this.cwd) !== installed.binding.entrySha256)
+            throw Error('Installed service observation no longer belongs to this launch');
+        };
+      }) : undefined;
     const intent = deferred.length ? this.appStopIntents.get(entry.name) : undefined;
     const runtime = await this.bootstrapRuntime(bootstrapAbsPath);
     const standby = this.standby.get(handle);
@@ -3337,6 +3349,7 @@ export class OrchestratorService extends EventEmitter {
         maxQueueSize: 200,
         spawnOptions: {
           ...(beforeSpawn && { beforeSpawn }),
+          ...(observeInternalServices && { observeInternalServices }),
           name: `${entry.name}/${procEntry.name}`,
           version: '1.0.0',
           allMethodsPublic: true,
@@ -3440,6 +3453,7 @@ export class OrchestratorService extends EventEmitter {
 
       const spawnOpts = {
         ...(beforeSpawn && { beforeSpawn }),
+        ...(observeInternalServices && { observeInternalServices }),
         ...(grants.has(procEntry.name) && { shutdownTimeout }),
         name: `${entry.name}/${procEntry.name}`,
         version: '1.0.0',

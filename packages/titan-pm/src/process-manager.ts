@@ -206,7 +206,7 @@ export class ProcessManager extends EventEmitter implements IProcessManager {
     const processMetadata = ProcessClass ? this.getProcessMetadata(ProcessClass) : undefined;
     // Admission belongs to the parent. Do not serialize its closure into the
     // worker options/config or announce a process that has not been admitted.
-    const { beforeSpawn, ...mergedOptions } = this.mergeOptions(processMetadata, options);
+    const { beforeSpawn, observeInternalServices, ...mergedOptions } = this.mergeOptions(processMetadata, options);
     if (beforeSpawn) {
       await beforeSpawn();
       this.assertOpen();
@@ -237,6 +237,7 @@ export class ProcessManager extends EventEmitter implements IProcessManager {
         // and requestTimeout even though they were present in `config`.
         ...mergedOptions,
         processId,
+        ...(observeInternalServices && { observeInternalServices }),
         // Retained for custom/mock spawners using the legacy constructor alias.
         config: mergedOptions,
         transport: this.mapTransport(mergedOptions.netron?.transport),

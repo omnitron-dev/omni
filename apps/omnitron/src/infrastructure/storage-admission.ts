@@ -362,19 +362,19 @@ export class StorageAdmission {
 
   /** Passive lookup after a lost response. Never substitutes a newer session. */
   readRecovery(permit: StorageRecoveryPermit): StorageRecoveryReceipt | undefined {
-    const digest = storageRecoveryDigest(permit);
-    if (!digest) return;
+    const permitDigest = storageRecoveryDigest(permit);
+    if (!permitDigest) return undefined;
     const ledger = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }));
     const scope = jobKey(permit.key);
     const job = ledger.jobs[scope], g = job?.guard;
-    if (job && g?.kind === 'recovery' && g.digest === digest && isDeepStrictEqual(g.permit, permit)) {
-      const result = { permit: g.permit, digest };
+    if (job && g?.kind === 'recovery' && g.digest === permitDigest && isDeepStrictEqual(g.permit, permit)) {
+      const result = { permit: g.permit, digest: permitDigest };
       return job.hold ? { ...result, state: 'assigned' } :
         { ...result, state: 'settled', recovery: job.settled!.recovery! };
     }
     const last = ledger.lastRecoveries?.[scope];
-    if (last?.digest === digest && isDeepStrictEqual(last.permit, permit))
-      return { permit: last.permit, digest, state: 'released', recovery: last.recovery };
+    if (last?.digest === permitDigest && isDeepStrictEqual(last.permit, permit))
+      return { permit: last.permit, digest: permitDigest, state: 'released', recovery: last.recovery };
     return undefined;
   }
 
@@ -382,9 +382,9 @@ export class StorageAdmission {
    * sample never gives another session permission to act. */
   guardRecovery(input: StorageRecoveryGuardRequest): void {
     const { action, permit } = input;
-    const digest = storageRecoveryDigest(permit);
+    const permitDigest = storageRecoveryDigest(permit);
     const invalid = () => Error('Storage recovery assignment changed');
-    if (!digest || !isDeepStrictEqual(input, action === 'acquire' ? { action, permit } :
+    if (!permitDigest || !isDeepStrictEqual(input, action === 'acquire' ? { action, permit } :
         action === 'release' ? { action, permit, snapshot: input.snapshot, recovery: input.recovery } : null)) throw invalid();
     const scope = jobKey(permit.key);
     const epoch = storageSuccessor(permit.key.owner, permit.successor)!;
@@ -404,12 +404,12 @@ export class StorageAdmission {
             signature !== hold.topology || !(storageBudget(sample, hold.request) instanceof Map) ||
             Object.values(ledger.jobs).some(j => j.guard?.kind === 'recovery' && j.guard.permit.permitId === permit.permitId) ||
             Object.values(ledger.lastRecoveries ?? {}).some(g => g.permit.permitId === permit.permitId)) throw invalid();
-        const pin = { digest, acquired: now, topology: signature };
+        const pin = { digest: permitDigest, acquired: now, topology: signature };
         job.guard = { kind: 'recovery', permit, ...pin, binding: recoveryBinding(pin) };
         ledger.minimumEpoch = epoch;
       } else {
         const g = job.guard, { recovery } = input;
-        if (g?.kind !== 'recovery' || g.digest !== digest || !isDeepStrictEqual(g.permit, permit) ||
+        if (g?.kind !== 'recovery' || g.digest !== permitDigest || !isDeepStrictEqual(g.permit, permit) ||
             g.topology !== signature || job.hold || !validRecovery(g, recovery) ||
             !isDeepStrictEqual(job.settled?.recovery, recovery) || !storagePools(sample)) throw invalid();
         (ledger.lastRecoveries ??= {})[scope] = { ...g, recovery, released: now, binding: recoveryBinding(g, recovery, now) };

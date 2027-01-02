@@ -34,7 +34,7 @@ export function storageGrant(authority: string) {
 
 /** Stable across transports. A matching digest alone never proves acquisition or a receiver fence. */
 export function storageRecoveryDigest(input: StorageRecoveryPermit): string | undefined {
-  if (!input?.key) return;
+  if (!input?.key) return undefined;
   const { key, proofSha256, review, effectDigest, sessionDigest, successor, snapshotId, measuredAt, expiresAt, permitId } = input;
   const { project, stack, job, owner, id, revision, version } = key;
   const canonical = { key: { project, stack, job, owner, id, revision, version }, proofSha256, review,
@@ -44,7 +44,7 @@ export function storageRecoveryDigest(input: StorageRecoveryPermit): string | un
       ![proofSha256, review, effectDigest, sessionDigest, version].every(d => typeof d === 'string' && /^[a-f0-9]{64}$/.test(d)) ||
       !storageSuccessor(owner, successor) || ![measuredAt, expiresAt].every(t =>
         typeof t === 'string' && Number.isFinite(Date.parse(t)) && new Date(t).toISOString() === t) ||
-      Date.parse(measuredAt) >= Date.parse(expiresAt) || !isDeepStrictEqual(input, canonical)) return;
+      Date.parse(measuredAt) >= Date.parse(expiresAt) || !isDeepStrictEqual(input, canonical)) return undefined;
   return createHash('sha256').update(JSON.stringify(['storage-recovery/1', canonical])).digest('hex');
 }
 

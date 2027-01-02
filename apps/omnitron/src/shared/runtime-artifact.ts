@@ -41,6 +41,25 @@ interface RuntimeEntry {
   receive?: ((sha256: string) => void) | undefined;
 }
 
+// Let the next sibling start as soon as any reader finishes its metadata,
+// without changing traversal order or admitting children until the whole
+// window is valid. On failure, drain readers and report the earliest name.
+async function inspectFrontier(names: string[], inspect: (name: string) => Promise<RuntimeEntry>) {
+  if (names.length <= AUDIT_CONCURRENCY) return settle(names.map(inspect));
+  const entries = new Array<RuntimeEntry>(names.length);
+  const errors = new Map<number, unknown>();
+  let cursor = 0;
+  await settle(Array.from({ length: AUDIT_CONCURRENCY }, async () => {
+    while (!errors.size && cursor < names.length) {
+      const index = cursor++;
+      try { entries[index] = await inspect(names[index]!); }
+      catch (error) { errors.set(index, error); }
+    }
+  }));
+  if (errors.size) throw errors.get(Math.min(...errors.keys()));
+  return entries;
+}
+
 // Keep the original batches for error order and freshness checks, but let
 // free readers advance past a pending small file. A window ends on a batch
 // boundary and retains at most the former 4 MiB of small-file payload.
@@ -127,10 +146,12 @@ async function inspectTree(root: string, unchangedSince?: number, check?: Runtim
   };
 
   // Only a bounded frontier performs I/O. Hash order is independent of completion order.
+  // Keep the previous scheduling boundary for caller-provided policy callbacks.
+  const window = audit ? AUDIT_CONCURRENCY : PREFETCH_ENTRIES;
   for (let offset = 0; offset < pending.length;) {
-    const next = pending.slice(offset, offset + AUDIT_CONCURRENCY);
+    const next = pending.slice(offset, offset + window);
     offset += next.length;
-    const batch = await settle(next.map(inspect));
+    const batch = await inspectFrontier(next, inspect);
     for (const entry of batch) {
       // A freshness walk needs the full set of names and identities, but
       // only directories and links need another structural check at the end.

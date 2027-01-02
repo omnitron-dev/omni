@@ -245,6 +245,61 @@ it('preserves the protocol byte order across directories, executable files, link
   expect(await runtimeArtifactDigest(root)).toBe(expected.digest('hex'));
 });
 
+it('keeps at most 16 metadata readers busy past a stalled sibling and preserves digest order', async () => {
+  const { root } = await sealed();
+  const file = (n: number) => path.join(root, 'files', 'z' + String(n).padStart(2, '0'));
+  for (let n = 0; n < 48; n++) await fs.writeFile(file(n), String(n));
+  const expected = await runtimeArtifactDigest(root);
+  const stat = fs.lstat.bind(fs), last = gate(), release = gate();
+  let active = 0, maximum = 0;
+  vi.spyOn(fs, 'lstat').mockImplementation(async (...args) => {
+    active++;
+    maximum = Math.max(maximum, active);
+    try {
+      if (args[0] === file(0)) await release.promise;
+      if (args[0] === file(47)) last.resolve();
+      return await stat(...args);
+    } finally { active--; }
+  });
+  const audit = runtimeArtifactDigest(root);
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([last.promise, new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => reject(Error('An idle metadata reader waited for the first batch')), 2000);
+    })]);
+  } finally {
+    clearTimeout(timeout);
+    release.resolve();
+    expect(await audit).toBe(expected);
+  }
+  expect(maximum).toBe(16);
+  expect(active).toBe(0);
+});
+
+it('drains metadata readers and prioritises an earlier failure without opening any payload', async () => {
+  const { root } = await sealed();
+  const file = (n: number) => path.join(root, 'files', 'z' + String(n).padStart(2, '0'));
+  for (let n = 0; n < 48; n++) await fs.writeFile(file(n), String(n));
+  const stat = fs.lstat.bind(fs), open = vi.spyOn(fs, 'open'), failed = gate();
+  const errors: string[] = [];
+  let active = 0;
+  vi.spyOn(fs, 'lstat').mockImplementation(async (...args) => {
+    active++;
+    try {
+      if (args[0] === file(17)) { errors.push('later'); failed.resolve(); throw Error('later metadata'); }
+      if (args[0] === file(0)) { await failed.promise; errors.push('earlier'); throw Error('earlier metadata'); }
+      return await stat(...args);
+    } finally { active--; }
+  });
+  const deadline = setTimeout(failed.resolve, 2000);
+  try {
+    await expect(runtimeArtifactDigest(root)).rejects.toThrow('earlier metadata');
+    expect(errors).toEqual(['later', 'earlier']);
+    expect(active).toBe(0);
+    expect(open).not.toHaveBeenCalled();
+  } finally { clearTimeout(deadline); }
+});
+
 it('overlaps small-file reads with a bounded number of open descriptors', async () => {
   const { root } = await sealed();
   for (let index = 0; index < 24; index++) await fs.writeFile(path.join(root, 'files', `extra-${index}`), Buffer.alloc(32 * 1024));

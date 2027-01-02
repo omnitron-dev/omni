@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { getExecutionSignal } from '@xec-sh/core';
 import { readRuntimeManifest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
@@ -31,6 +32,13 @@ async function syncDirectory(dir) {
   try { await handle.sync(); } finally { await handle.close(); }
 }
 
+async function checkVerifier(linuxFs, signal) {
+  const packed = await readInput(linuxFs, pin.bytes, signal);
+  if (pin.version !== '0.13.10' || packed.length !== pin.bytes ||
+      'sha512-' + createHash('sha512').update(packed).digest('base64') !== pin.integrity)
+    throw Error('Expected the pinned @xec-sh/linux-fs 0.13.10 archive');
+}
+
 // The receiver inventory builder already uses an independently sealed, native
 // SDK to importKernelBuild, resolve the archive, extract a private snapshot,
 // project its modes and run describeReceiver with the pinned Xec verifier.
@@ -55,10 +63,7 @@ export async function publishInitialRuntime(home, revision, { source, readerArti
       throw Error('Incomplete Linux runtime');
   }
   // Refuse a bad verifier before importing anything into the immutable catalog.
-  const packed = await readInput(linuxFs, pin.bytes, signal);
-  if (pin.version !== '0.13.10' || packed.length !== pin.bytes ||
-      'sha512-' + createHash('sha512').update(packed).digest('base64') !== pin.integrity)
-    throw Error('Expected the pinned @xec-sh/linux-fs 0.13.10 archive');
+  await checkVerifier(linuxFs, signal);
 
   const work = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'initial-publish-'));
   try {
@@ -133,16 +138,42 @@ export async function publishInitialInputs(home, revision, artifact, readerArtif
   }
 }
 
+async function publication(commit, values, progress) {
+  const home = process.env.OMNITRON_HOME;
+  if (values.previous !== undefined || values.work !== undefined) {
+    if (!values.previous || !values.work || values.source !== undefined || values.artifact !== undefined)
+      throw Error('Use --previous and --work together, without a local distribution');
+    await directory(home);
+    await directory(values.work, true);
+    if (values.work === home || values.work.startsWith(home + path.sep) || home.startsWith(values.work + path.sep))
+      throw Error('Keep the CI workspace separate from the controller');
+    await checkVerifier(values.linuxFs, getExecutionSignal());
+    const { qualifyInitial } = await import('../host-update/initial-distribution.js');
+    const { previous, work, readerArtifact } = values;
+    const root = fileURLToPath(new URL('../../', import.meta.url));
+    const localRuntime = path.join(home, 'runtime/releases', readerArtifact);
+    const result = await qualifyInitial({ commit, previous, work, readerArtifact, localRuntime, root,
+      signal: getExecutionSignal() });
+    progress('Linux handoff and published release verified');
+    return publishInitialRuntime(home, commit, { ...values, ...result });
+  }
+  if (!values.source || !values.artifact)
+    throw Error('Specify --previous and --work for CI or --source and --artifact for a sealed runtime');
+  return publishInitialRuntime(home, commit, values);
+}
+
 export function command(program, options = {}) {
   program.command('publish-initial-runtime <commit>')
     .description('Publish a sealed Linux x64 v24.10.0 distribution to the local controller for first installation')
     .allowExcessArguments(false)
-    .requiredOption('--source <directory>', 'Sealed Linux runtime outside OMNITRON_HOME')
-    .requiredOption('--artifact <digest>', 'Expected protocol-1 target SHA-256')
+    .option('--previous <commit>', 'Qualify against this exact predecessor using the native Linux CI workflow')
+    .option('--work <directory>', 'Private directory for resuming this qualification and retaining the verified runtime')
+    .option('--source <directory>', 'Existing sealed Linux runtime outside OMNITRON_HOME')
+    .option('--artifact <digest>', 'Expected protocol-1 target SHA-256 for an existing runtime')
     .requiredOption('--reader-artifact <digest>', 'Trusted installed native controller runtime SHA-256')
     .requiredOption('--linux-fs <archive>', 'Pinned @xec-sh/linux-fs 0.13.10 release package')
     .action(async (commit, values) => {
-      const result = await publishInitialRuntime(process.env.OMNITRON_HOME, commit, values);
+      const result = await publication(commit, values, options.progress ?? console.error);
       (options.progress ?? console.log)(JSON.stringify(result, null, 2));
     });
 }

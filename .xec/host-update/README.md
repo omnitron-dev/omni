@@ -36,6 +36,27 @@ sealed Linux x64 Node v24.10.0 directory outside the controller, its full
 source commit and its protocol-1 artifact SHA-256. Use the original
 `@xec-sh/linux-fs` 0.13.10 package pinned in `linux-fs.json`.
 
+For automatic preparation, use the release checkout and an existing private
+work directory (mode 0700) outside the controller home. Select the full
+revision of an independently reviewed predecessor in the main history.
+This command dispatches the Linux handoff, verifies the native archive,
+source checks and published release identity, and imports the result.
+
+```sh
+pnpm exec xec publish-initial-runtime "$COMMIT" \
+  --previous "$PREVIOUS_COMMIT" --work "$PRIVATE_WORK_DIRECTORY" \
+  --reader-artifact "$READER_SHA256" --linux-fs "$RELEASED_LINUX_FS_TGZ"
+```
+
+If interrupted, repeat with the same inputs and directory. Xec records the
+intent before dispatch, the run ID when received and the selected attempt
+before transfer. An unconfirmed request can only resume that intent.
+Changing either commit, the reader or a confirmed attempt requires separate
+review. Keep the work directory until the catalog publication is verified.
+
+For a distribution already qualified and retained by the release publisher,
+the local input form skips dispatch and download.
+
 ```sh
 pnpm exec xec publish-initial-runtime "$COMMIT" \
   --source "$SEALED_LINUX_DIRECTORY" --artifact "$LINUX_ARTIFACT_SHA256" \

@@ -999,7 +999,7 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       await commit(checkout, 'changed checkout');
       for (const prior of [undefined, approved]) await gate(prior);
       const generation = live.apps[0]!.generation;
-      const rebuild = (id: string) => {
+      const rebuild = (id: typeof generation) => {
         live.apps[0]!.generation = status.apps[0]!.generation = view.apps[0]!.generation = id;
       };
       rebuild(randomUUID());

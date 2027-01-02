@@ -216,6 +216,27 @@ describe('the health check loop recovers what is down', () => {
     expect(calls).toEqual(['default']);
   });
 
+  it.each([true, false])('reports the next health check decision without the driver error (permanent=%s)', async permanent => {
+    const logger = silentLogger();
+    const db = new DatabaseManager({ connection: { dialect: 'sqlite', connection: ':memory:' } }, logger as never);
+    const loop = db as unknown as {
+      connections: Map<string, { connected: boolean; permanent?: boolean }>;
+      reconnect(name: string): Promise<void>;
+      runHealthChecks(): Promise<void>;
+    };
+    loop.connections.set('default', { connected: false });
+    const reconnect = vi.spyOn(loop, 'reconnect').mockImplementation(async name => {
+      loop.connections.set(name, { connected: false, permanent });
+      throw new Error('private driver detail');
+    });
+    await loop.runHealthChecks();
+    expect(logger.warn.mock.calls).toEqual([[{ connection: 'default' }, permanent
+      ? 'Permanent connection failure. The health check loop will not retry'
+      : 'Connection is still down. The health check loop will retry']]);
+    await loop.runHealthChecks();
+    expect(reconnect).toHaveBeenCalledTimes(permanent ? 1 : 2);
+  });
+
   it('two overlapping ticks produce one attempt', async () => {
     // `setInterval` does not await the tick, and `reconnect` tears a pool down
     // and builds another, so this property has to hold.

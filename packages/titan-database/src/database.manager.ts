@@ -608,10 +608,16 @@ export class DatabaseManager implements IDatabaseManager {
     try {
       await this.reconnect(name);
       this.logger.info({ connection: name }, 'Connection recovered by the health check loop');
-    } catch (error) {
+    } catch {
+      // The failed attempt can replace the entry. Report the same decision
+      // the next health check will make, without echoing the driver error.
+      const current = this.connections.get(name);
+      if (!current || current.connected || current.connecting) return;
       this.logger.warn(
-        { connection: name, error: describeError(error) },
-        'Connection is still down; will try again on the next health check'
+        { connection: name },
+        current.permanent
+          ? 'Permanent connection failure. The health check loop will not retry'
+          : 'Connection is still down. The health check loop will retry'
       );
     } finally {
       this.recovering.delete(name);

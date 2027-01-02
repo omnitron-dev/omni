@@ -16,6 +16,7 @@ export const LumenFrontmatterSchema = z
   .object({
     id: z.string().optional(),
     title: z.string().optional(),
+    titleTemplate: z.literal(false).optional(),
     description: z.string().optional(),
     status: z.enum(['draft', 'canonical', 'deprecated', 'verified']).or(z.string()).optional(),
     version: z.string().optional(),

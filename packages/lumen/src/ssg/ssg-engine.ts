@@ -14,9 +14,9 @@ import { FILE_TREE_CSS } from './file-tree-styles.js';
 import { prepareHtmlPage, escapeHtml } from './assemble-html.js';
 import { CodeStyles } from './code-styles.js';
 import { renderDocumentShell, type RenderDocumentHtmlOptions } from './render-html.js';
-import { generateLlmsTxt } from '../ai/llms-txt.js';
-import { renderCorpusMarkdown } from '../ai/corpus-markdown.js';
-import { llmsFullFromMarkdown } from '../ai/llms-full.js';
+import { llmsTxtFromProjection } from '../ai/llms-txt.js';
+import { renderProjectedMarkdown } from '../ai/corpus-markdown.js';
+import { llmsFullFilesFromMarkdown } from '../ai/llms-full.js';
 import { mirrorsFromMarkdown } from '../ai/route-mirrors.js';
 import { canonicalRoutePath, corpusDocumentRoute, markdownMirrorPath, normalizeBaseUrl } from '../corpus/routes.js';
 import { buildSearchAssets } from '../search/index-builder.js';
@@ -255,9 +255,17 @@ export async function buildStaticSite(
   const renderPage = async (doc: CorpusDocument) => {
     const route = corpusDocumentRoute(doc);
     const canonicalRoute = canonicalRoutePath(route, config.trailingSlash);
+    const titleOptions = {
+      siteTitle: config.title,
+      titleTemplate: doc.frontmatter?.['titleTemplate'] === false ? undefined : config.titleTemplate,
+      currentPath: route,
+    };
+    const name = doc.frontmatter?.['title'];
+    const fallbackTitle = typeof name === 'string' && name.trim() ? name : doc.title?.trim() ? doc.title : doc.id;
     if (!doc.ast) {
-      return { route, head: '<!DOCTYPE html><html><head>',
-        tail: `</head><body><h1>${escapeHtml(doc.title || doc.id)}</h1></body></html>` };
+      const page = prepareHtmlPage({ ...titleOptions, title: fallbackTitle, lang: doc.locale ?? config.defaultLocale,
+        contentHtml: `<h1>${escapeHtml(fallbackTitle)}</h1>`, shellWrapped: true });
+      return { route, ...page };
     }
 
     const shell = await renderDocumentShell(doc.ast, {
@@ -265,7 +273,8 @@ export async function buildStaticSite(
       macros: config.katexMacros,
       locale: doc.locale ?? config.defaultLocale,
       baseUrl: config.baseUrl,
-      currentPath: route,
+      ...titleOptions,
+      fallbackTitle,
       signal: renderSignal,
       renderTimeoutMs: options?.renderTimeoutMs,
       writeStyle,
@@ -356,13 +365,16 @@ export async function buildStaticSite(
   }
 
   // 3. Generate AI Agent endpoints strictly from projected public corpus
-  const llmsTxt = generateLlmsTxt(projectedCorpus, config, audience);
-  const markdown = renderCorpusMarkdown(projectedCorpus, config, audience);
-  const llmsFullTxt = llmsFullFromMarkdown(markdown);
+  const llmsTxt = llmsTxtFromProjection(projectedCorpus, config);
+  const markdown = renderProjectedMarkdown(projectedCorpus, config);
+  const { root: llmsFullTxt, parts } = llmsFullFilesFromMarkdown(markdown, config);
   const mirrors = mirrorsFromMarkdown(markdown);
 
-  currentAssets['llms.txt'] = 'llms.txt';
-  currentAssets['llms-full.txt'] = 'llms-full.txt';
+  for (const [path, content] of [['llms.txt', llmsTxt], ['llms-full.txt', llmsFullTxt]] as const) {
+    currentAssets[path] = config.llmsFull?.mode === 'split'
+      ? { path, hash: computeContentHash(content), sri: computeSriHash(content), sizeBytes: Buffer.byteLength(content) }
+      : path;
+  }
 
   // 4. Generate Pagefind search index shards + portable ESM runtime strictly from projected public corpus
   const searchResult = await buildSearchAssets(projectedCorpus, config, audience);
@@ -370,6 +382,28 @@ export async function buildStaticSite(
   for (const [relPath, fileContent] of Object.entries(searchResult.files)) {
     assets.set(relPath, fileContent);
   }
+
+  // /part.txt can alias a page even when HTML lives at part.txt.html. Check
+  // files and their parents before inserting any generated assets into the map.
+  const endpoints = new Set(['llms.txt', 'llms-full.txt', ...parts.keys()]);
+  const directories = new Set<string>();
+  if (parts.size) directories.add('llms-full');
+  for (const path of parts.keys()) directories.add(path.slice(0, path.lastIndexOf('/')));
+  const checkEndpoint = (name: string, route = false) => {
+    const path = name.replace(/^\/+/, '');
+    if (!path.startsWith('llms')) return;
+    if (endpoints.has(path) || (!route && directories.has(path))) throw new Error(`Output collision: ${path}`);
+    for (let end = path.indexOf('/'); end !== -1; end = path.indexOf('/', end + 1)) {
+      const parent = path.slice(0, end);
+      if (endpoints.has(parent)) throw new Error(`Output collision: ${parent}`);
+    }
+  };
+  for (const path of assets.keys()) checkEndpoint(path);
+  for (const path of mirrors.keys()) {
+    if (path.endsWith('.md')) checkEndpoint(path);
+  }
+  for (const route of pages.keys()) checkEndpoint(route.includes('%') ? decodeURIComponent(route) : route, true);
+  for (const [path, content] of parts) assets.set(path, content);
 
   // A generation inventories exactly the bytes it emits, never previous routes.
   for (const [path, content] of assets) {

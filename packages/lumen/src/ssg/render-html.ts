@@ -20,7 +20,7 @@ import { buildHtmlPage, type HtmlPageOptions } from './assemble-html.js';
 import { renderDocumentContent } from './render-react.js';
 import type { CodeStyles } from './code-styles.js';
 
-export interface RenderDocumentHtmlOptions extends CorpusProjectionOptions {
+export interface RenderDocumentHtmlOptions extends CorpusProjectionOptions, Pick<HtmlPageOptions, 'titleTemplate' | 'siteTitle'> {
   macros?: Record<string, string>;
   compactCodeLines?: boolean;
   theme?: 'light' | 'dark' | string;
@@ -87,7 +87,7 @@ export async function renderDocumentHtml(ast: LumenDocumentAst, options?: Render
 
 /** SSG can choose client resources from the completed layout before assembling the page. */
 export async function renderDocumentShell(
-  ast: LumenDocumentAst, options?: RenderDocumentHtmlOptions & { codeStyles?: CodeStyles },
+  ast: LumenDocumentAst, options?: RenderDocumentHtmlOptions & { codeStyles?: CodeStyles; fallbackTitle?: string },
 ): Promise<HtmlPageOptions> {
   options?.signal?.throwIfAborted();
   const theme = options?.theme ?? 'dark';
@@ -99,6 +99,11 @@ export async function renderDocumentShell(
     ast,
     createDocumentAccessPredicate(roles, options?.accessFilter)
   );
+  const declared = effectiveAst.frontmatter.title;
+  const title = declared?.trim() ? declared : (docAllowed && options?.fallbackTitle) || 'Documentation';
+  // Fill a blank authored heading only on the projected copy. Leave a
+  // document without a declared heading in control of its own structure.
+  if (declared !== undefined && !declared.trim()) effectiveAst.frontmatter.title = title;
 
   const cache = createCache({ key: 'css' });
   // Enable Emotion's SSR cache before rendering; extraction happens once in buildHtmlPage.
@@ -182,7 +187,10 @@ export async function renderDocumentShell(
   const ogType = effectiveAst.frontmatter?.['ogType'];
 
   return {
-    title: String(effectiveAst.frontmatter?.title ?? 'Documentation'),
+    title,
+    siteTitle: options?.siteTitle,
+    titleTemplate: effectiveAst.frontmatter?.titleTemplate === false ? undefined : options?.titleTemplate,
+    currentPath,
     ogType: ogType === 'website' || ogType === 'article' ? ogType : home ? 'website' : 'article',
     description: effectiveAst.frontmatter?.description ? String(effectiveAst.frontmatter.description) : undefined,
     lang: locale,

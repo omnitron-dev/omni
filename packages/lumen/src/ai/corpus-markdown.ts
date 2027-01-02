@@ -34,7 +34,11 @@ function documentLinks(
 
 /** Resolve once against the audience projection, before either Markdown output is serialized. */
 export function renderCorpusMarkdown(graph: CorpusGraph, config?: LumenConfig, options?: CorpusProjectionOptions) {
-  const corpus = projectCorpus(graph, options);
+  return renderProjectedMarkdown(projectCorpus(graph, options), config);
+}
+
+/** The SSG has already filtered this graph and resolved its public URLs and examples. */
+export function renderProjectedMarkdown(corpus: CorpusGraph, config?: LumenConfig) {
   const documents = corpus.getAllDocuments();
   const sections = new Map<string, string>();
   for (const document of documents) {

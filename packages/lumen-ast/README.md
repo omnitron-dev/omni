@@ -104,6 +104,11 @@ For the reverse direction, pass `'source'` and an absolute source range. An exac
 
 ## Document presentation
 
+The article carries the author's explicit `status` in `properties.dataStatus`
+in the HTML tree and in `data-status` in the serialized HTML. Absent and
+whitespace-only values omit the property. To style drafts, declare
+`status: draft` in frontmatter and use `article[data-status="draft"]`.
+
 `toHtmlTree` returns standard HAST after applying the same URL, HTML and plain-JSON props policies used by `toHtmlSsr`. The latter serializes that tree; it does not implement a second document walker. Typed `element.data.lumen` metadata identifies widgets and registered examples for a trusted host renderer. Authored HTML attributes and AST `data` cannot supply this metadata. Code, math and diagram generators produce their own escaped fragments; authored raw HTML always passes through the HTML policy.
 
 Block widgets use `div` hosts; widgets in paragraphs, emphasis, authored inline elements and file-tree annotations use `span`. An inline component must return phrasing content. Registered examples include source disclosures and require a separate block. Static HTML retains the widget fallback and readable source when no component renderer is present.

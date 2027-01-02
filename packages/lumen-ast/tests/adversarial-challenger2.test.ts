@@ -244,7 +244,7 @@ if (a < b && c > d) {
       };
 
       const html = toHtmlSsr(emptyAst);
-      expect(html).toBe('<article class="lumen-doc" data-status="draft"></article>');
+      expect(html).toBe('<article class="lumen-doc"></article>');
 
       const cleanMd = toCleanMarkdown(emptyAst);
       expect(cleanMd).toBe('');

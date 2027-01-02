@@ -10,6 +10,21 @@ const roots: string[] = [];
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
+it('reuses the same generation when producers return identical paths in another order', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lumen-order-'));
+  roots.push(root);
+  const output = join(root, 'out');
+  const files = new Map([['z/index.md', 'Z'], ['llms-full/en/0001.txt', 'one'], ['a.txt', 'A']]);
+  await publishGeneration(output, files);
+  const proof = verifyGeneration(output);
+  const inode = statSync(output).ino;
+  expect(Object.keys(proof.files)).toEqual(['a.txt', 'llms-full/en/0001.txt', 'z/index.md']);
+  const reversed = new Map([...files].reverse());
+  expect(await publishGeneration(output, reversed)).toEqual([...reversed.keys(), '.lumen-generation.json']);
+  expect(verifyGeneration(output)).toEqual(proof);
+  expect(statSync(output).ino).toBe(inode);
+});
+
 it('replaces the complete generation and retains the prior build when validation fails', async () => {
   const root = mkdtempSync(join(tmpdir(), 'lumen-publish-'));
   roots.push(root);

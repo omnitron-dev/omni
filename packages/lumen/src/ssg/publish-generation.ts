@@ -199,7 +199,9 @@ export async function publishGeneration(
   const owner: PublicationOwner = { pid: process.pid, identity: lifetime.identity };
   const inventory: Inventory = Object.create(null);
   const inputs = [...files];
-  for (const [path, content] of inputs) {
+  // Concurrent producers may finish in different orders. Sort only for the
+  // proof, leaving caller order intact for writes and the returned file list.
+  for (const [path, content] of [...inputs].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
     if (!safePath(path)) throw new Error(`Unsafe output path: ${path}`);
     if (path === inventoryFile) throw new Error('Reserved output inventory path');
     inventory[path] = { bytes: Buffer.byteLength(content), sha256: hash(content) };

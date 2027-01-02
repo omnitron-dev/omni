@@ -1,5 +1,6 @@
 import type { LumenUserConfig, LumenConfig } from './schema.js';
 import { LumenUserConfigSchema } from './schema.js';
+import { llmsLocales } from '../ai/llms-locales.js';
 
 export function defineLumenConfig(input: LumenUserConfig): LumenConfig {
   const parsed = LumenUserConfigSchema.safeParse(input);
@@ -29,8 +30,11 @@ export function defineLumenConfig(input: LumenUserConfig): LumenConfig {
     locales = [userConfig.defaultLocale];
   }
 
+  if (userConfig.llmsFull?.mode === 'split') llmsLocales(locales, defaultLocale);
+
   return {
     title: userConfig.title,
+    ...(userConfig.titleTemplate !== undefined && { titleTemplate: userConfig.titleTemplate }),
     tagline: userConfig.tagline ?? '',
     url: userConfig.url ?? 'http://localhost:3000',
     baseUrl,
@@ -48,6 +52,7 @@ export function defineLumenConfig(input: LumenUserConfig): LumenConfig {
     pagesDir: userConfig.pagesDir,
     clientEntry: userConfig.clientEntry,
     documentIndex: userConfig.documentIndex,
+    ...(userConfig.llmsFull && { llmsFull: userConfig.llmsFull }),
     islands: userConfig.islands,
     examples: userConfig.examples,
     stylesheets: userConfig.stylesheets ?? [],

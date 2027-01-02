@@ -99,6 +99,30 @@ Use `lumen pdf --outDir pdf` for PDF files, `lumen types --outDir generated` for
 
 `srcDir` (default `docs`) must exist and be a directory. An empty source directory is valid, including a site whose content comes only from `pagesDir`; explicitly configured `pagesDir` must also exist. `lumen build` always publishes its output. `lumen types` writes `never` unions for an empty public corpus. `lumen pdf` rejects an empty public selection and unknown `pdf.paperSections` entries, which select document IDs or source paths. Exported PDF names follow document IDs within the output directory; absolute paths and traversal are rejected. Parsing errors fail all exports.
 
+## Browser titles and publication status
+
+Set `titleTemplate: '{title} · {site}'` in `defineLumenConfig` to include the
+site name in the browser tab. For a site named **Handbook**, a page named
+**Setup** gets the title **Setup · Handbook**. The page heading, Open Graph
+title and Markdown export still use **Setup**. Without a template Lumen uses
+the page title alone.
+
+The static site builder uses the first nonblank value among the frontmatter
+title, the visible corpus title and the document ID. Direct server rendering
+falls back to `Documentation`.
+
+Use exactly one `{title}` and optionally one `{site}`. In a direct call to
+`renderDocumentHtml`, supply `siteTitle` when using `{site}`. A page with
+`titleTemplate: false` in its frontmatter skips the template. A title that
+already matches the template or equals the site name is left alone.
+An explicit, nonempty HTML title from a layout takes precedence. Multiple
+titles or an empty explicit title produce a build error.
+
+For an article in progress, set `status: draft` in its frontmatter.
+Lumen emits `data-status` only for an explicitly supplied, nonblank status.
+Check any styles that previously expected the attribute on every article.
+Use the site's audience and publishing rules to control access.
+
 ## Mathematical publications and proof alternatives
 
 Use `CorpusGraph.addDocument` for each source, with a distinct document ID for each edition and locale. A math object's `id` is a stable anchor within that document. Its display number may repeat across chapters. Adding `publication` opts the object into document-local anchor names and exact proof dependencies.
@@ -248,3 +272,47 @@ export default defineLumenConfig({
 Lumen uses each target's title and public route, including the site base and trailing slash policy.
 Missing, inaccessible, duplicate and self-referential destinations fail the build. No links are
 inserted into the HTML body or the dependency graph. Render the HTML list in `theme.layout`.
+
+## Full-text exports by language
+
+By default, `llms-full.txt` contains the entire visible corpus in dependency order. Setting
+`llmsFull: { mode: 'single' }` produces the same file. Check that clients can follow a
+Markdown index before enabling split mode.
+
+```ts
+import { defineLumenConfig } from '@omnitron-dev/lumen';
+
+export default defineLumenConfig({
+  title: 'Reference',
+  url: 'https://example.org',
+  baseUrl: '/docs/',
+  locales: ['en', 'pt-br', 'zh-tw'],
+  llmsFull: { mode: 'split', maxBytes: 1_048_576 },
+});
+```
+
+In split mode, `/docs/llms-full.txt` is a catalog. It lists document counts by language
+and links to each part in reading order, with its byte count and first and last titles.
+For example, the first Portuguese part lives at `/docs/llms-full/pt-br/0001.txt`.
+`llms.txt` links to the catalog and still lists individual Markdown mirrors. The build
+publishes only the catalog and parts in place of the previous combined file.
+
+Set `locale` in document frontmatter. A missing locale uses `defaultLocale`. Lumen matches
+language tags canonically and preserves the configured spelling and order in the output.
+Split mode rejects duplicate, invalid and undeclared locales. Languages without visible
+text have no parts. The site builder reuses the audience-filtered Markdown prepared for
+mirrors, including `documentIndex` links. A document without an AST contributes its heading.
+
+`maxBytes` must be a positive safe integer. It bounds the UTF-8 size of the catalog and
+each part, including headings and separators. Documents stay whole. If a document or
+the catalog exceeds the limit, or an output path conflicts, the build fails and leaves
+the previous generation available. The budget applies per file. The build still holds
+the complete set of parts in memory. Part numbers can change between releases, so
+revalidate these URLs by content and deploy the entire generation together.
+
+For programmatic use, `generateLlmsFullFiles(corpus, config, options?)` returns
+`{ root, parts }`. The root is the text of `llms-full.txt`. The map keys are paths
+relative to the output directory, such as `llms-full/en/0001.txt`. Single mode returns
+an empty map. The SSG result exposes the root as `llmsFullTxt` and each part in `assets`
+and the asset manifest. Use `generateLlmsFullTxt(corpus, config, options?)` to explicitly
+request one complete string in either mode.

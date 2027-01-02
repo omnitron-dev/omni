@@ -146,9 +146,13 @@ export function toHtmlTree(ast: LumenDocumentAst, options?: SsrOptions): Root {
   const hasTitleHeading = ast.children.some(node => node.type === 'heading' && node.depth === 1);
   const title = ast.frontmatter.title && !hasTitleHeading
     ? [element('h1', {}, [text(String(ast.frontmatter.title))])] : [];
+  const status = ast.frontmatter.status;
   return {
     type: 'root',
-    children: [element('article', { className: ['lumen-doc'], dataStatus: String(ast.frontmatter.status ?? 'draft') }, [
+    children: [element('article', {
+      className: ['lumen-doc'],
+      ...(typeof status === 'string' && status.trim() ? { dataStatus: status } : {}),
+    }, [
       ...title,
       ...renderNodesToTree(ast.children, {
         macros, diagramCounter: 0, widgetCounter: 0,
@@ -162,6 +166,16 @@ export function toHtmlTree(ast: LumenDocumentAst, options?: SsrOptions): Root {
 /** Static HTML is a serialization of the same semantic tree consumed by React hosts. */
 export function toHtmlSsr(ast: LumenDocumentAst, options?: SsrOptions): string {
   return serializeTree(toHtmlTree(ast, options));
+}
+
+/** Titles in a rendered head fragment. Only direct elements count: examples
+ * in comments, raw text, templates and SVG have no document title semantics. */
+export function htmlHeadTitles(head: string): string[] {
+  if (!/<title[\s/>]/i.test(head)) return [];
+  const tree = raw({ type: 'root', children: [{ type: 'raw', value: head }] });
+  if (tree.type !== 'root') throw new TypeError('Expected an HTML head fragment');
+  return tree.children.flatMap(node => node.type === 'element' && node.tagName === 'title'
+    ? [node.children.map(child => child.type === 'text' ? child.value : '').join('')] : []);
 }
 
 /** Fragment serializer used by the Markdown exporter; it shares the document walker. */

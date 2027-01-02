@@ -43,17 +43,18 @@ export function projectDocumentAst(
   return projectDocumentAccess(ast, createDocumentAccessPredicate(roles, options));
 }
 
-function collectAllowedAstIds(nodes: LumenNode[]): {
-  headingIds: Set<string>;
+function collectAstMetadata(nodes: LumenNode[]): {
+  headers: CorpusHeader[];
   mathIds: Set<string>;
 } {
-  const headingIds = new Set<string>();
+  const headers: CorpusHeader[] = [];
   const mathIds = new Set<string>();
 
   const walk = (list: LumenNode[]) => {
     for (const node of list) {
-      if (node.type === 'heading' && typeof node.id === 'string' && node.id) {
-        headingIds.add(node.id);
+      if (node.type === 'heading') {
+        headers.push({ id: typeof node.id === 'string' ? node.id : '',
+          title: extractNodePlainText(node).trim(), depth: Number(node.depth ?? 1) });
       } else if (node.type === 'mathEnvironment' && typeof node.id === 'string' && node.id) {
         mathIds.add(node.id);
       }
@@ -64,7 +65,7 @@ function collectAllowedAstIds(nodes: LumenNode[]): {
   };
 
   walk(nodes);
-  return { headingIds, mathIds };
+  return { headers, mathIds };
 }
 
 /**
@@ -90,19 +91,22 @@ export function projectCorpusDocument(doc: CorpusDocument, options?: CorpusProje
     };
   }
 
-  const { headingIds, mathIds } = collectAllowedAstIds(projectedAst.children);
-  const allowedAnchors = new Set<string>([...headingIds, ...mathIds]);
+  const { headers, mathIds } = collectAstMetadata(projectedAst.children);
+  const allowedAnchors = new Set([...headers.map(h => h.id).filter(Boolean), ...mathIds]);
+  // The CLI infers a missing title from the first heading before access
+  // projection. Rebuild that cache from visible text, including inline nodes.
+  const declared = doc.frontmatter?.['title'] ?? doc.ast.frontmatter.title;
+  const inferred = !(typeof declared === 'string' && declared.trim()) &&
+    (doc.headers?.[0]?.title ?? collectAstMetadata(doc.ast.children).headers[0]?.title) === doc.title;
 
   const filteredAnchors = (doc.anchors ?? []).filter((a) => allowedAnchors.has(a));
-  const filteredHeaders: CorpusHeader[] | undefined = doc.headers
-    ? doc.headers.filter((h) => !h.id || headingIds.has(h.id))
-    : undefined;
   const filteredMath: CorpusMathObject[] = (doc.mathObjects ?? []).filter((m) => mathIds.has(m.id));
 
   return {
     ...doc,
     anchors: filteredAnchors,
-    ...(filteredHeaders ? { headers: filteredHeaders } : {}),
+    ...(doc.headers && { headers }),
+    ...(inferred && { title: headers[0]?.title || doc.id }),
     mathObjects: filteredMath,
     ast: projectedAst,
   };

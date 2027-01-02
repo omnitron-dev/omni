@@ -87,8 +87,20 @@ export const LumenLocalesConfigSchema = z.union([
   }).strict(),
 ]);
 
+export const LumenLlmsFullConfigSchema = z.discriminatedUnion('mode', [
+  z.strictObject({ mode: z.literal('single') }),
+  z.strictObject({ mode: z.literal('split'), maxBytes: z.int().positive() }),
+]);
+export type LumenLlmsFullConfig = z.infer<typeof LumenLlmsFullConfigSchema>;
+
+export const LumenTitleTemplateSchema = z.string().refine(
+  template => template.split('{title}').length === 2 && template.split('{site}').length <= 2,
+  'titleTemplate requires exactly one {title} and at most one {site}',
+);
+
 export const LumenUserConfigSchema = z.object({
   title: z.string().min(1, 'Project title is required'),
+  titleTemplate: LumenTitleTemplateSchema.optional(),
   tagline: z.string().optional(),
   url: z.string().optional(),
   baseUrl: z.string().optional(),
@@ -106,6 +118,7 @@ export const LumenUserConfigSchema = z.object({
   pagesDir: z.string().optional(),
   clientEntry: z.string().optional(),
   documentIndex: z.custom<LumenDocumentIndex>(value => typeof value === 'function', 'Expected a document index function').optional(),
+  llmsFull: LumenLlmsFullConfigSchema.optional(),
   islands: z.record(z.string().min(1).max(256), islandComponent).optional(),
   examples: z.record(z.string().min(1), exampleGroup).optional(),
   stylesheets: z.array(z.string()).optional(),
@@ -125,6 +138,8 @@ export type LumenUserConfig = z.input<typeof LumenUserConfigSchema>;
 
 export interface LumenConfig {
   title: string;
+  /** Tab title only. Use {title} once and {site} at most once. */
+  titleTemplate?: string;
   tagline?: string;
   url?: string;
   baseUrl: string;
@@ -149,6 +164,8 @@ export interface LumenConfig {
   pagesDir?: string;
   clientEntry?: string;
   documentIndex?: LumenDocumentIndex;
+  /** Split by configured locale and cap each UTF-8 file, including the root catalog. Defaults to one file. */
+  llmsFull?: LumenLlmsFullConfig;
   /** Explicit server components; share the same registry with the client LumenShell. */
   islands?: IslandRegistry;
   examples?: Record<string, z.output<typeof exampleGroup>>;

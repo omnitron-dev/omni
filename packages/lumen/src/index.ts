@@ -13,6 +13,7 @@ export {
   LumenThemeConfigSchema,
   LumenPdfConfigSchema,
   LumenLocalesConfigSchema,
+  LumenLlmsFullConfigSchema,
   LumenSidebarItemSchema,
   LumenSidebarDocItemSchema,
   LumenSidebarLinkItemSchema,
@@ -86,7 +87,9 @@ export type {
 } from './ssg/index.js';
 
 // 5. AI Agent Endpoints Subsystem
-export { generateLlmsTxt, generateLlmsFullTxt, generateRouteMirrors, runLumenMcpServer } from './ai/index.js';
+export { generateLlmsTxt, generateLlmsFullTxt, generateLlmsFullFiles, generateRouteMirrors, runLumenMcpServer } from './ai/index.js';
+export type { LlmsFullFiles } from './ai/index.js';
+export type { LumenLlmsFullConfig } from './config/index.js';
 
 // 6. Search Index & Asset Manifest Subsystems
 export { tokenizeMultilingual, generateSearchIndex, buildSearchIndex } from './search/index.js';

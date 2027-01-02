@@ -10,7 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Console can prepare a registered Debian or Ubuntu x86-64 host and install Omnitron from a verified Linux distribution. The controller checks the dedicated account, required packages, disk reserve and systemd registrations, verifies the two services and three running roles, and checks the managed update path before enabling startup on reboot. Reopening the dialog reads the original installation record.
-- `xec publish-initial-runtime` publishes the release's verified Linux inventory and pinned Xec verifier for the local controller.
+- `xec publish-initial-runtime` can qualify and download an exact Linux build, resume an interrupted CI request, and publish the verified inventory and pinned Xec verifier for the local controller.
+- Lumen can export `llms-full.txt` as an index of size-limited, per-language parts. The default remains a single file.
+- Lumen supports a configurable browser title template and a per-page opt-out.
+
+### Fixed
+
+- Lumen omits the article status when no status was supplied and derives implicit titles from visible sections.
+- Prism CountrySelect announces the country once, wraps long labels and keeps decorative flags out of the accessibility tree.
 
 ## [0.4.50] - 2027-01-02
 

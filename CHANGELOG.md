@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.51] - 2027-01-02
+
 ### Added
 
 - Console can prepare a registered Debian or Ubuntu x86-64 host and install Omnitron from a verified Linux distribution. The controller checks the dedicated account, required packages, disk reserve and systemd registrations, verifies the two services and three running roles, and checks the managed update path before enabling startup on reboot. Reopening the dialog reads the original installation record.

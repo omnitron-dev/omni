@@ -324,7 +324,7 @@ function openOwner(state: DaemonStateStore) {
     const room = { totalBytes: 2 ** 40, availableBytes: 2 ** 38, observedAt: measuredAt };
     const uses = policy.destinations.map(pin => ({ ...scope, ...pin, ...room, container: pin.service }));
     return { id: randomUUID(), owner, measuredAt, expiresAt: expires(), gaps: [], writeVerified: false,
-      host: [{ role: 'scratch', device: 'disk', ...room }], volumes: [{ engine: 'local', device: 'disk', filesystemId: 'data', uses }] };
+      host: [{ role: 'scratch', device: 'disk', ...room }], volumes: [{ engine: 'local', device: 'disk', filesystemId: 'data', ...room, uses }] };
   }, () => owner));
   return rpc;
 }

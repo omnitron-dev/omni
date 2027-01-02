@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { expect, it } from 'vitest';
 import type { ReleaseManifest } from '../../src/release/manifest.js';
@@ -67,12 +68,16 @@ it('previews the committed workspace without loading code, installing, or deepen
     const selectedRelease = { id, manifestSha256 }, selected = { release: id, manifestSha256, nodeId: 'node', pin: 'pin', prepared: '1'.repeat(64) };
     const saved = { release: id, registration: 'registration', recipient: selected.pin, input: { storeRoot, nodeId: 'node', manifestSha256 } };
     const scope = { project: 'site', stack: 'stage' };
-    const projects = Object.assign(Object.create(ProjectService.prototype), {
+    const store = {
+      selectProjectsSync: () => [],
+      kvGetSync: (key: string) => key === remoteReleaseSourceKey('site', 'stage', selected.prepared) ? saved : null,
+    };
+    const projects = new ProjectService(createNullLogger(), {} as never, store as never);
+    Object.assign(projects, {
       resolveProjectStack: async () => scope,
       getStack: () => ({ selectedRelease, type: 'remote' }),
       projectConfigurations: () => [{ name: scope.project, path: app }],
       placement: () => ({ registration: 'registration', selected }),
-      daemonStateStore: { kvGetSync: (key: string) => key === remoteReleaseSourceKey('site', 'stage', selected.prepared) ? saved : null },
     });
     let shadow = false;
     const rpc = new ReleaseRpcService({ testBaseline: () => shadow

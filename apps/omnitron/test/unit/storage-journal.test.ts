@@ -27,6 +27,7 @@ import {
   storageTopology,
   StorageJournalFullError,
   type StorageApproval,
+  type StorageDeclineRelease,
   type StorageUnapprovedDecline,
   type StorageJournalOptions,
   type TrustedJournal,
@@ -379,16 +380,52 @@ test('a competing approval keeps its own key across guard release and lost repli
     assert.equal(status.declineAfterMs, Date.now());
     assert(status.lastDeclineGuard);
     assert.deepEqual(status.lastDeclineGuard, { ...held, result: decision.result, receiptDigest: finish.receiptDigest });
-    const withdraw = { ...options, authority: next };
+    const ack = { lastDeclineGuard: status.lastDeclineGuard, declineAfterMs: status.declineAfterMs };
+    local.kvInsertOnceSync('release', ack);
+    await local.dispose();
+    const release = local.kvGetSync<StorageDeclineRelease>('release', { strict: true });
+    assert(release);
+    assert.deepEqual(release, ack);
+    const ordinary = { ...options, authority: next };
+    const withdraw = { ...ordinary, release };
     const settleOnce = vi.spyOn(next, 'settleStorage');
     assert.equal(await recovered.declineReady(withdraw), false); // Still the release millisecond.
     assert.deepEqual(await recovered.journal.resolve(business), approved);
     vi.setSystemTime(Date.now() + 1);
     assert.equal(await recovered.declineReady({ ...withdraw, key: intent.key }), false);
-    const changed = { ...status, lastDeclineGuard: { ...status.lastDeclineGuard, versionDigest: hash(approved.key.version) } };
-    const read = vi.spyOn(next, 'storageStatus').mockResolvedValue(changed);
+    assert.equal(await recovered.declineReady(ordinary), false); // Missing saved receipt.
+    const checked = await next.storageStatus({ ...scope, declineId: approved.key.id });
+    const { lastDeclineGuard: pin, declineAfterMs: after, ...missing } = checked;
+    assert(pin && after && checked.declineCheck);
+    assert.deepEqual(checked.declineCheck, { id: approved.key.id, released: true, sampledAfterMs: after });
+    const changed = [
+      missing,
+      { ...checked, declineAfterMs: after - 1 },
+      { ...checked, lastDeclineGuard: { ...pin, attemptId: randomUUID() } },
+      { ...checked, lastDeclineGuard: { ...pin, receiptDigest: hash('other receipt') } },
+      { ...checked, lastDeclineGuard: { ...pin, guardId: randomUUID() } },
+      { ...checked, lastDeclineGuard: { ...pin, versionDigest: hash(approved.key.version) } },
+      { ...checked, declineCheck: { ...checked.declineCheck, id: 'another-id' } },
+      { ...checked, declineCheck: { ...checked.declineCheck, sampledAfterMs: after - 1 } },
+      { ...checked, declineCheck: { ...checked.declineCheck, sampledAfterMs: Date.now() } },
+    ];
+    for (const altered of changed) {
+      // A consistently wrong projection must not spend the withdrawal CAS.
+      const read = vi.spyOn(next, 'storageStatus').mockResolvedValue(altered);
+      assert.equal(await recovered.declineReady(withdraw), false);
+      assert.equal(await recovered.declineReady(ordinary), false);
+      read.mockRestore();
+      assert.deepEqual(await recovered.journal.resolve(business), approved);
+      assert.equal(settleOnce.mock.calls.length, 0);
+    }
+    const old = vi.spyOn(next, 'storageStatus').mockResolvedValue({ revision: 0, submitted: false });
+    assert.equal(await recovered.declineReady(ordinary), false);
+    old.mockRestore();
+    const forged = { lastDeclineGuard: { ...pin, attemptId: randomUUID() }, declineAfterMs: after };
+    assert.equal(await recovered.declineReady({ ...withdraw, release: forged }), false);
+    const switched = vi.spyOn(next, 'storageStatus').mockResolvedValueOnce(checked).mockResolvedValueOnce(missing);
     assert.equal(await recovered.declineReady(withdraw), false);
-    read.mockRestore();
+    switched.mockRestore();
     assert.deepEqual(await recovered.journal.resolve(business), approved);
     assert.equal(settleOnce.mock.calls.length, 0);
     settleOnce.mockImplementationOnce(async request => {
@@ -399,6 +436,20 @@ test('a competing approval keeps its own key across guard release and lost repli
     recovered.close();
     assert.equal(local.kvGetSync<typeof decision>('decision', { strict: true })?.quotaHeld, true);
     const reader = x.open();
+    assert.equal(await reader.declineReady(ordinary), false);
+    assert.equal(await reader.declineReady({ ...withdraw, release: forged }), false);
+    const settled = await next.storageStatus({ ...scope, declineId: approved.key.id });
+    assert.equal(settled.declineAfterMs, after);
+    assert.equal(settled.declineCheck?.sampledAfterMs, Date.now());
+    assert(settled.declineCheck);
+    const regressed = vi.spyOn(next, 'storageStatus').mockResolvedValueOnce(settled)
+      .mockResolvedValueOnce({ ...settled, declineCheck: { ...settled.declineCheck, sampledAfterMs: after } });
+    assert.equal(await reader.declineReady(withdraw), false);
+    regressed.mockRestore();
+    const lost = vi.spyOn(next, 'storageStatus').mockResolvedValueOnce(settled)
+      .mockResolvedValueOnce({ ...settled, ...forged });
+    assert.equal(await reader.declineReady(withdraw), false);
+    lost.mockRestore();
     assert.equal(await reader.declineReady(withdraw), true);
     assert.equal((await reader.journal.resolve(business))?.state, 'withdrawn');
     assert.equal(await reader.journal.claim(approved.key, expires()), false);

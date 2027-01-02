@@ -50,6 +50,10 @@ export interface StorageBatch {
 }
 
 export interface StorageScope { project: string; stack: string; job: string }
+export interface StorageStatusRequest extends StorageScope {
+  /** Ask the owner to distinguish an unguarded ID from an incomplete release receipt. */
+  declineId?: string;
+}
 export interface StorageTicket extends StorageScope {
   batch: string;
   token: string;
@@ -82,6 +86,7 @@ export type StorageSettlement = {
 } | {
   outcome: 'declined-ready';
   key: StorageJobKey;
+  release?: StorageDeclineRelease;
   proof: string;
   snapshot: string;
   ticket?: StorageReservation;
@@ -124,14 +129,21 @@ export interface StorageDeclineCompletion {
   /** Digest of the independently retained application decision. */
   receiptDigest: string;
 }
+/** Independently retained owner acknowledgement. The release time never advances. */
+export interface StorageDeclineRelease {
+  lastDeclineGuard: StorageDeclineGuard & StorageDeclineCompletion;
+  declineAfterMs: number;
+}
 export type StorageDeclineGuardRequest = { key: StorageJobKey; snapshot: string; attemptId: string } & (
   { action: 'acquire' } |
   ({ action: 'release'; guardId: string; recovery?: { successor: string; fenceDigest: string } } & StorageDeclineCompletion)
 );
 export interface StorageStatus {
+  /** Only for a declineId query. This observation floor can advance after release. */
+  declineCheck?: { id: string; released: boolean; sampledAfterMs: number };
   declineGuard?: StorageDeclineGuard;
   lastDeclineGuard?: StorageDeclineGuard & StorageDeclineCompletion;
-  /** After release the owner's observation must start strictly after this owner-clock timestamp. */
+  /** Immutable owner-clock timestamp of lastDeclineGuard. */
   declineAfterMs?: number;
   revision: number;
   lastCommitted?: string;

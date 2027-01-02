@@ -109,6 +109,29 @@ function readyFixture({ onTestFinished }: TestContext, evidence?: { proofSha256:
 }
 
 const evidence = { proofSha256: 'e'.repeat(64), review: 'f'.repeat(64) };
+localJournal('a winning approval can still submit and commit before the next guard rotates', async context => {
+  const x = readyFixture(context, evidence);
+  const original = x.writer.unapprovedKey(x.options.approval);
+  const intent = { key: original, attemptId: randomUUID() };
+  const sample = async () => (await x.rpc.observeStorage()).id;
+  await x.rpc.guardStorageDecline({ ...intent, action: 'acquire', snapshot: await sample() });
+  const guard = x.status().declineGuard!;
+  vi.advanceTimersByTime(1);
+  await x.rpc.guardStorageDecline({ ...intent, action: 'release', snapshot: await sample(),
+    guardId: guard.guardId, receiptDigest: 'c'.repeat(64), result: 'approval-won' });
+  vi.advanceTimersByTime(1);
+  const other = { key: { ...original, id: 'page-2' }, action: 'acquire' as const, attemptId: randomUUID() };
+  await expect(x.rpc.guardStorageDecline({ ...other, snapshot: await sample() })).rejects.toThrow();
+  expect(await x.jobs.run(id)).toEqual({ state: 'committed', batch: id });
+  expect(x.submit).toHaveBeenCalledOnce();
+  expect(x.execute).toHaveBeenCalledOnce();
+  expect(x.settle).toHaveBeenCalledOnce();
+  expect(x.status()).toMatchObject({ lastCommitted: id, revision: 1 });
+  vi.advanceTimersByTime(1);
+  await x.rpc.guardStorageDecline({ ...other, key: { ...other.key, revision: 1 }, snapshot: await sample() });
+  expect(x.status().declineGuard?.id).toBe(other.key.id);
+});
+
 for (const lost of ['reserve', 'submit', 'execute'] as const) localJournal(
   `reads the exact obligation after a lost ${lost} reply without issuing or settling work`, async context => {
     const x = readyFixture(context, evidence);
@@ -337,7 +360,7 @@ for (const phase of ['none', 'reserved', 'submitted']) localJournal(
     await expect(x.operator.declineReady(x.options)).rejects.toThrow('Lost refusal response');
     x.operator.close();
     expect((await x.writer.journal.resolve(id))?.state).toBe('withdrawn');
-    const status = x.status();
+    const status = await x.rpc.storageStatus({ ...scope, declineId: id });
     vi.spyOn(x.rpc, 'storageStatus').mockResolvedValueOnce({ ...status, declined: {
       ...status.declined!, version: 'e'.repeat(64),
     } });
@@ -418,9 +441,9 @@ localJournal('an atomic claim on another worker wins before withdrawal and keeps
   });
   expect(await x.jobs.run(id)).toEqual(pending);
   const state = x.status();
-  vi.spyOn(x.rpc, 'storageStatus').mockImplementationOnce(async () => {
+  vi.spyOn(x.rpc, 'storageStatus').mockImplementationOnce(async request => {
     expect(await x.writer.journal.claim(x.saved, state.outstanding!.expiresAt)).toBe(true);
-    return state;
+    return InfrastructureRpcService.prototype.storageStatus.call(x.rpc, request);
   });
   expect(await x.operator.declineReady(x.options)).toBe(false);
   expect(await x.operator.declineReady(x.options)).toBe(false);

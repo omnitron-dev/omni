@@ -904,6 +904,11 @@ describe('storage decline guards', () => {
       expect(reopened.activity()).toMatchObject([{ phase: 'reconcile' }]);
     } else {
       expect(reopened.status(scope)).toEqual({ revision: 0, submitted: false });
+      const legacy = reopened.status({ ...scope, declineId: key.id });
+      expect(legacy.declineCheck).toMatchObject({ id: key.id, released: true });
+      expect(legacy.lastDeclineGuard).toBeUndefined();
+      expect(() => reopened.declineReady({ outcome: 'declined-ready', key: { ...key, version: 'f'.repeat(64) },
+        snapshot, proof: 'c'.repeat(64), submitted: false })).toThrow();
       reopened.assertDrained();
     }
     expect(reopened.status({ ...scope, job: 'index' })).toEqual({ revision: 0, submitted: false });
@@ -923,12 +928,36 @@ describe('storage decline guards', () => {
       service.guardDecline({ ...release((await service.observe()).id, guardId), result });
       expect(() => peer.declineReady(withdrawal)).toThrow();
       vi.advanceTimersByTime(1);
-      const fresh = { ...withdrawal, snapshot: (await peer.observe()).id };
+      const unbound = { ...withdrawal, snapshot: (await peer.observe()).id };
+      const { lastDeclineGuard, declineAfterMs } = service.status(scope);
+      if (!lastDeclineGuard || !declineAfterMs) throw Error('Missing release');
+      const ack = { lastDeclineGuard, declineAfterMs };
+      const fresh = { ...unbound, release: ack };
+      expect(() => peer.declineReady(unbound)).toThrow();
+      for (const changed of [
+        { ...ack, declineAfterMs: declineAfterMs - 1 },
+        { ...ack, lastDeclineGuard: { ...lastDeclineGuard, attemptId: randomUUID() } },
+        { ...ack, lastDeclineGuard: { ...lastDeclineGuard, receiptDigest: 'c'.repeat(64) } },
+        { ...ack, lastDeclineGuard: { ...lastDeclineGuard, guardId: randomUUID() } },
+      ]) expect(() => peer.declineReady({ ...fresh, release: changed })).toThrow();
       expect(() => peer.declineReady({ ...fresh, key })).toThrow();
       expect(service.status(scope)).toMatchObject({ revision: 0, lastDeclineGuard: { result, guardId } });
       if (result === 'approval-won') {
+        const other = { ...key, id: 'page-2' };
+        expect(() => peer.guardDecline({ ...acquire(fresh.snapshot, randomUUID()), key: other })).toThrow();
         peer.declineReady(fresh);
         expect(service.status(scope)).toMatchObject({ revision: 1, declined: approvedKey });
+        // A new revision may rotate the scope's last guard without losing the older acknowledgement.
+        vi.advanceTimersByTime(1);
+        const second = { ...other, revision: 1 };
+        const attempt = randomUUID();
+        peer.guardDecline({ ...acquire((await peer.observe()).id, attempt), key: second });
+        vi.advanceTimersByTime(1);
+        const nextGuard = peer.status(scope).declineGuard!;
+        peer.guardDecline({ ...release((await peer.observe()).id, nextGuard.guardId, attempt), key: second });
+        expect(service.status(scope).lastDeclineGuard?.id).toBe(second.id);
+        expect(open().status({ ...scope, declineId: key.id })).toMatchObject({ ...ack, declined: approvedKey,
+          declineCheck: { id: key.id, released: true, sampledAfterMs: Date.now() } });
       } else {
         expect(() => peer.declineReady(fresh)).toThrow();
         expect(service.status(scope)).toMatchObject({ revision: 0, lastDeclineGuard: { result, guardId } });

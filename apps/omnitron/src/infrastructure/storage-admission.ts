@@ -3,8 +3,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type {
   StorageActivity, StorageBatch, StorageDecision, StoragePressure, StorageRecovery, StorageReservation, StorageScope,
-  StorageDeclineCompletion, StorageDeclineGuard, StorageDeclineGuardRequest,
-  StorageSettlement, StorageSnapshot, StorageStatus, StorageTicket,
+  StorageDeclineCompletion, StorageDeclineGuard, StorageDeclineGuardRequest, StorageDeclineRelease,
+  StorageSettlement, StorageSnapshot, StorageStatus, StorageStatusRequest, StorageTicket,
 } from '../shared/dto/storage.js';
 import { storageGrant, storageSuccessor, storageTopology as topology, storageUuid } from '../shared/storage-job-policy.js';
 import { storageMargin } from '../shared/runtime-space.js';
@@ -29,14 +29,15 @@ interface Job {
   guard?: { pin: StoredGuard; binding?: string; acquired: number; previous?: Job['settled'] };
   lastCommitted?: string;
   settled?: { token?: string; batch: string; outcome: StorageSettlement['outcome'];
-    recovery?: StorageRecovery; lease?: StorageReservation; declined?: StorageStatus['declined'] };
+    recovery?: StorageRecovery; lease?: StorageReservation; declined?: StorageStatus['declined']; release?: StoredRelease };
 }
 type GuardReceipt = StoredGuard & StorageDeclineCompletion;
+type StoredRelease = { pin: GuardReceipt; binding?: string; released: number };
 interface Ledger {
   jobs: Record<string, Job>;
   sampledAfter: number;
   minimumEpoch?: number;
-  lastGuards?: Record<string, { pin: GuardReceipt; binding?: string; released: number }>;
+  lastGuards?: Record<string, StoredRelease>;
 }
 type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvUpdateSync'>;
 const key = 'storage.batch.v1';
@@ -60,6 +61,27 @@ function guardStatus(pin: StoredGuard): StorageDeclineGuard {
   const { owner, id, revision, versionDigest, attemptId, guardId } = pin;
   if (!attemptId) throw Error('Storage decline guard has no original attempt');
   return { owner, id, revision, versionDigest, topology: pin.topology, attemptId, guardId };
+}
+
+function releaseStatus({ pin, released }: StoredRelease): StorageDeclineRelease {
+  return { lastDeclineGuard: { ...guardStatus(pin), result: pin.result, receiptDigest: pin.receiptDigest },
+    declineAfterMs: released };
+}
+
+function declineCheck(ledger: Ledger, scope: string, id: string) {
+  if (!valid(id)) throw Error('Invalid storage decline ID');
+  const last = ledger.lastGuards?.[scope], settled = ledger.jobs[scope]?.settled;
+  // A later guard may replace the scope's last receipt before the caller
+  // reads its acknowledgement. Keep the exact proof with the last settlement.
+  const saved = settled?.batch === id ? settled.release : undefined;
+  if (saved && (!saved.pin.attemptId || saved.pin.id !== id || saved.pin.result !== 'approval-won' ||
+      saved.pin.revision !== settled?.declined?.revision || saved.pin.owner !== settled?.declined?.owner ||
+      !bytes(saved.released) || !digest(saved.pin.receiptDigest) ||
+      !validGuard(scope, saved.pin, saved.binding, saved.released) ||
+      (last?.pin.id === id && !isDeepStrictEqual(last, saved)))) throw Error('Invalid storage decline receipt');
+  const release = saved ?? (last?.pin.id === id ? last : undefined);
+  const sampledAfterMs = Math.max(ledger.sampledAfter, last?.released ?? 0, release?.released ?? 0);
+  return { release, check: { id, released: release !== undefined, sampledAfterMs } };
 }
 
 function validGuard(scope: string, pin: StoredGuard, binding: string | undefined, at: number): boolean {
@@ -249,16 +271,15 @@ export class StorageAdmission {
     return this.observe();
   }
 
-  status(scope: StorageScope): StorageStatus {
+  status(scope: StorageStatusRequest): StorageStatus {
     const ledger = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }));
     const id = jobKey(scope);
-    const job = ledger.jobs[id], last = ledger.lastGuards?.[id];
+    const query = scope.declineId === undefined ? undefined : declineCheck(ledger, id, scope.declineId);
+    const job = ledger.jobs[id], last = query ? query.release : ledger.lastGuards?.[id];
     return {
       ...(job?.guard && { declineGuard: guardStatus(job.guard.pin) }),
-      ...(last?.pin.attemptId && {
-        lastDeclineGuard: { ...guardStatus(last.pin), result: last.pin.result, receiptDigest: last.pin.receiptDigest },
-        declineAfterMs: Math.max(ledger.sampledAfter, last.released),
-      }),
+      ...(last?.pin.attemptId && releaseStatus(last)),
+      ...(query && { declineCheck: query.check }),
       revision: job?.revision ?? 0, submitted: job?.hold?.submitted ?? false,
       ...(job?.lastCommitted && { lastCommitted: job.lastCommitted }),
       ...(job?.hold && { outstanding: job.hold.lease }),
@@ -445,6 +466,7 @@ export class StorageAdmission {
       if (action === 'acquire') {
         const slots = new Set([...Object.keys(ledger.lastGuards ?? {}), ...Object.keys(ledger.jobs), scope]);
         if (record?.guard || slots.size > 1024 || prior?.pin.id === id ||
+            (prior?.pin.result === 'approval-won' && prior.pin.revision === revision) ||
             Object.values(ledger.jobs).some(j => j.guard?.pin.attemptId === attemptId) ||
             Object.values(ledger.lastGuards ?? {}).some(last => last.pin.attemptId === attemptId)) throw invalid();
         const pin = { ...identity, guardId: randomUUID() };
@@ -482,10 +504,10 @@ export class StorageAdmission {
       const ledger = readLedger(current);
       const record = ledger.jobs[scope], hold = record?.hold;
       const sample = this.recent.get(snapshot);
-      const last = ledger.lastGuards?.[scope];
+      const { release: last, check } = declineCheck(ledger, scope, id);
       if (record?.guard || !sample || sample.id !== this.latest || sample.owner !== owner || this.owner(intent) !== owner ||
           (storageGrant(owner)?.epoch ?? 0) < (ledger.minimumEpoch ?? 0) ||
-          !fresh(sample, Date.now(), Math.max(ledger.sampledAfter, last?.released ?? 0)) ||
+          !fresh(sample, Date.now(), check.sampledAfterMs) ||
           sample.gaps.length || sample.writeVerified !== false ||
           (!record && Object.keys(ledger.jobs).length >= 1024) || (record?.revision ?? 0) !== revision ||
           record?.lastCommitted === id || record?.settled?.declined?.id === id ||
@@ -493,9 +515,11 @@ export class StorageAdmission {
         throw Error('Storage withdrawal changed');
       // The trusted journal verifies the winning approval. The controller
       // can independently exclude the refusal key, even without a ticket.
-      if (last?.pin.id === id && (last.pin.result !== 'approval-won' || last.pin.owner !== owner ||
-          last.pin.revision !== revision || last.pin.topology !== topology(sample) ||
-          last.pin.versionDigest === createHash('sha256').update(version).digest('hex')))
+      if (check.released !== (input.release !== undefined) ||
+          (last && (!last.pin.attemptId || !isDeepStrictEqual(input.release, releaseStatus(last)) ||
+            last.pin.result !== 'approval-won' || last.pin.owner !== owner ||
+            last.pin.revision !== revision || last.pin.topology !== topology(sample) ||
+            last.pin.versionDigest === createHash('sha256').update(version).digest('hex'))))
         throw Error('Storage withdrawal changed');
       if (hold && (hold.lease.owner !== owner || hold.lease.batch !== id || !hold.lease.observedSettlement ||
           hold.request.expectedOwner !== owner || hold.request.jobVersion !== version ||
@@ -503,7 +527,8 @@ export class StorageAdmission {
           Date.parse(sample.measuredAt) < Date.parse(hold.measuredAt) || topology(sample) !== hold.topology ||
           !(storageBudget(sample, hold.request) instanceof Map))) throw Error('Storage withdrawal changed');
       ledger.jobs[scope] = { revision: revision + 1, ...(record?.lastCommitted && { lastCommitted: record.lastCommitted }),
-        settled: { batch: id, outcome: 'declined-ready', declined: { ...intent, withdrawalDigest } } };
+        settled: { batch: id, outcome: 'declined-ready', declined: { ...intent, withdrawalDigest },
+          ...(last && { release: last }) } };
       ledger.sampledAfter = Math.max(Date.now(), ledger.sampledAfter);
       return ledger;
     });

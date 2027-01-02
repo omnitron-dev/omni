@@ -306,12 +306,20 @@ lease throughout the following steps.
    `key = store.unapprovedKey(originalApproval)` and the approved
    `entry.key` have different versions.
 3. Independently read that decision back. Release the guard once using
-   the original `key` from acquisition. Confirm the exact release as below.
+   the original `key` from acquisition. Confirm the exact release as below
+   and durably save both fields of the acknowledgement with the decision.
 4. Only then, for unused work still in `ready`, call
-   `store.declineReady({ authority, key: entry.key, approval: originalApproval })`.
+   `store.declineReady({ authority, key: entry.key, approval: originalApproval, release })`.
+   Pass the same independently saved `release` when recovering a lost response.
    Only `true` permits consuming the local hold. Reconcile a started entry
    separately. The journal verifies the full approval. The controller
    independently rejects the original refusal key even without a reservation.
+
+The owner keeps the winning approval's receipt through this revision. A
+new guard cannot supersede it until the revision advances. Ordinary
+authorized execution can still reserve, submit, claim and settle the
+approved job. When withdrawing instead, the last settlement retains the
+original receipt across a subsequent guard rotation.
 
 For either decision, use a new checked observation of the same topology
 after the local commit. The release key always comes from acquisition.
@@ -326,8 +334,28 @@ await authority.guardStorageDecline({
 
 Confirm `storageStatus(scope).lastDeclineGuard` against every held field
 including both IDs, the result and receipt digest. After a lost response
-read this same record without reissuing release. Save the matching
-confirmation before another refusal. The controller rejects reuse of
+read this same record without reissuing release. Construct the
+`StorageDeclineRelease` exported by `@omnitron-dev/omnitron/storage-batch`
+from a single verified status and save it before another refusal.
+
+```ts
+import { isDeepStrictEqual } from 'node:util'
+import type { StorageDeclineRelease } from '@omnitron-dev/omnitron/storage-batch'
+
+const { declineGuard, lastDeclineGuard, declineAfterMs } = await authority.storageStatus(scope)
+if (declineGuard !== undefined || !lastDeclineGuard ||
+    !isDeepStrictEqual(lastDeclineGuard, { ...held, result, receiptDigest }) ||
+    declineAfterMs === undefined || !Number.isSafeInteger(declineAfterMs) || declineAfterMs <= 0) {
+  throw Error('Unconfirmed decline release')
+}
+const release: StorageDeclineRelease = { lastDeclineGuard, declineAfterMs }
+```
+
+Reload this pair from the durable application decision before withdrawal.
+Never reconstruct it from the status being checked. A missing field or
+different timestamp, attempt, guard or receipt digest leaves the hold in
+place, even if every subsequent observation reports the same discrepancy.
+The controller rejects reuse of
 attempt IDs in active guards and the last confirmation of each scope.
 Older requests also need the latest unexpired snapshot taken strictly
 after release and the current revision. Keep the scheduler's own durable
@@ -447,14 +475,26 @@ recheck the original key, state, quota and binding, then consume the hold
 exactly once. On `false` or error retain the hold. Never infer refusal from
 an absent object, a timeout or a journal restored from an earlier snapshot.
 
-While a decline guard is active, withdrawal cannot proceed. After a
-confirmed release, the private status supplies `declineAfterMs`. The SDK
-and controller require the owner's observation to start strictly later
-than this timestamp. A shared scan that began earlier, even in the release
+While a decline guard is active, withdrawal cannot proceed. For the
+ordinary call above the SDK requires explicit confirmation that the ID
+has no release. After `approval-won`, supply the additional saved `release`
+on every call, including readback. The SDK requests
+`storageStatus({ ...scope, declineId: savedKey.id })`. Only this private
+query returns `declineCheck` with the ID, `released` and `sampledAfterMs`,
+and selects the receipt for that ID. An older owner without this evidence
+cannot authorize the local withdrawal. Upgrade the owner before the SDK.
+
+The release time `declineAfterMs` is immutable. Other settlements can
+advance `declineCheck.sampledAfterMs` beyond that time. The SDK and
+controller require a new withdrawal observation to start strictly later
+than both. A shared scan that began earlier, even in the release
 millisecond, is too old. Compare the owner's `measuredAt` with its own
 timestamp. If the guard changes during the final business read, the SDK
 stops before changing the ready entry. Check the current journal and
 controller records before deciding whether a fresh observation is safe.
+When reading an already confirmed withdrawal, a later observation floor
+is valid. The saved release must still match exactly and the floor must
+never regress during the check.
 
 Withdrawal races `claim` in the same SQLite transaction. If withdrawal wins,
 `resolve` returns `withdrawn` permanently. This alone cannot release quota.

@@ -23,7 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- If approval wins a race with a refusal, storage withdrawal waits for the controller to confirm the guard release and report a newer observation. Earlier observations leave the ready job intact.
+- If approval wins a race with a refusal, pass the saved release acknowledgement to `declineReady` on withdrawal and recovery. The journal checks the attempt, receipt and release time against the controller before withdrawing the job. A missing or mismatched acknowledgement leaves the job ready.
+- Console restores keyboard focus to the run history when a completed run leaves the active filter while its details are open.
+- Prism scales input line boxes, floating labels, buttons and chips with the root font size. Labels and values remain separate at 200% text size.
 - Resetting a Prism upload field or rejecting a file clears the browser's stale selection. Keyboard navigation in a horizontally scrolled admin table brings partially hidden actions into view. Form alerts respect reduced motion when scrolling into view.
 - Closing a tab after a delay preserves focus when the user has moved to another field or tab.
 - Transfer eviction preserves pending preparation. A damaged archive no longer prevents cleanup of unrelated verified releases.

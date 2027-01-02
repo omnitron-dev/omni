@@ -8,7 +8,7 @@
 import { stackExecutionKey, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { HostIngressService } from '../infrastructure/host-ingress.service.js';
 import { StorageAdmission } from '../infrastructure/storage-admission.js';
-import type { StorageScope, StorageBatch, StorageSettlement, StorageSnapshot, StorageTicket } from '../shared/dto/storage.js';
+import type { StorageScope, StorageBatch, StorageSettlement, StorageSnapshot, StorageStatusRequest, StorageTicket } from '../shared/dto/storage.js';
 import type { HostIngressApply, HostIngressRemove, HostIngressSettings, HostIngressOwnerRestore, HostIngressTakeoverRollback } from '../infrastructure/host-ingress-types.js';
 import { Service, Public } from '@omnitron-dev/titan/decorators';
 import { Errors } from '@omnitron-dev/titan/errors';
@@ -80,7 +80,7 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
 
   // Outstanding tickets can authorize settlement. Never include them in viewer telemetry.
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
-  async storageStatus(scope: StorageScope) { return this.storageOwner().status(scope); }
+  async storageStatus(scope: StorageStatusRequest) { return this.storageOwner().status(scope); }
 
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
   async guardStorageDecline(input: import('../shared/dto/storage.js').StorageDeclineGuardRequest) {

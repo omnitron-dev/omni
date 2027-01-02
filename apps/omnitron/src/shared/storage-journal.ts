@@ -4,9 +4,9 @@ import { createHash, createHmac } from 'node:crypto';
 import fs, { closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
-import { checkPolicy, identifier as id, positive as validSize, roleOf, storageSuccessor, storageTopology } from './storage-job-policy.js';
+import { checkPolicy, identifier as id, positive as validSize, roleOf, storageSuccessor, storageTopology, storageUuid } from './storage-job-policy.js';
 import type { IOmnitronInfraService } from './dto/services.js';
-import type { StorageRecovery, StorageStatus } from './dto/storage.js';
+import type { StorageDeclineRelease, StorageRecovery, StorageStatus } from './dto/storage.js';
 import type {
   StorageJobEntry,
   StorageJobJournal,
@@ -80,10 +80,12 @@ export interface StorageDeclineOptions {
   authority: Pick<IOmnitronInfraService, 'observeStorage' | 'storageStatus' | 'settleStorage'>;
   key: Readonly<StorageJobKey>;
   approval: Readonly<StorageApproval>;
+  /** Required on every read and withdrawal after approval-won, from the saved acknowledgement. */
+  release?: Readonly<StorageDeclineRelease>;
 }
 /** Trusted operator only. The receiver must already have durably excluded
  * the old writer. Read the independent fence by the original business key. */
-export interface StorageRecoveryOptions extends StorageDeclineOptions {
+export interface StorageRecoveryOptions extends Omit<StorageDeclineOptions, 'release'> {
   successor: string;
   readFence(key: Readonly<StorageJobKey>): Promise<StorageRecovery | undefined>;
 }
@@ -714,37 +716,59 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
       s.outstandingTopology === undefined && s.outstandingVersionDigest === undefined;
   }
 
-  async function declineReady({ authority, approval, key: input }: StorageDeclineOptions): Promise<boolean> {
+  async function declineReady({ authority, approval, key: input, release: saved }: StorageDeclineOptions): Promise<boolean> {
     const key = verifiedKey(input);
     if (!key || !matchesApproval(approval, key)) return false;
+    // Pin the independent acknowledgement before any callbacks. Two mutually
+    // consistent owner reads alone cannot authenticate the original attempt.
+    if (saved !== undefined) {
+      if (!exact(saved, ['lastDeclineGuard', 'declineAfterMs']) || !validSize(saved.declineAfterMs) ||
+          !exact(saved.lastDeclineGuard, ['id', 'owner', 'revision', 'versionDigest', 'topology', 'attemptId',
+            'guardId', 'result', 'receiptDigest'])) return false;
+      const pin = saved.lastDeclineGuard;
+      if (pin.result !== 'approval-won' || pin.owner !== key.owner || pin.id !== key.id || pin.revision !== key.revision ||
+          !storageUuid(pin.attemptId) || !storageUuid(pin.guardId) || pin.guardId === pin.attemptId ||
+          !sha(pin.receiptDigest) || !sha(pin.topology) || !approval.evidence ||
+          pin.versionDigest !== createHash('sha256').update(declinedIntent(approval).result.key.version).digest('hex')) return false;
+    }
+    const release = structuredClone(saved);
     const scope = { project, stack, job };
+    const readStatus = () => authority.storageStatus({ ...scope, declineId: key.id });
+    const matchesRelease = (s: StorageStatus, floor: number) => {
+      const scopedCheck = s.declineCheck;
+      if (!scopedCheck || s.declineGuard !== undefined || !Number.isSafeInteger(scopedCheck.sampledAfterMs) ||
+          scopedCheck.sampledAfterMs < floor || !same(scopedCheck, { id: key.id, released: release !== undefined,
+            sampledAfterMs: scopedCheck.sampledAfterMs })) return false;
+      const { lastDeclineGuard, declineAfterMs } = s;
+      return release ? same(release, { lastDeclineGuard, declineAfterMs })
+        : lastDeclineGuard === undefined && declineAfterMs === undefined;
+    };
     const expected = { ...key, withdrawalDigest: withdrawalDigest(key) };
     const confirmed = (s: StorageStatus) => s.revision === key.revision + 1 && s.lastCommitted !== key.id &&
       (s.lastCommitted === undefined || id(s.lastCommitted)) && released(s) &&
       s.recovered === undefined && same(s.declined, expected);
     const state = transaction(false, () => read(key.id).row?.expires);
     if (state !== null && state !== false) return false;
-    const current = structuredClone(await authority.storageStatus(scope));
+    const current = structuredClone(await readStatus());
+    if (!current.declineCheck || !matchesRelease(current, release?.declineAfterMs ?? 0)) return false;
+    const floor = current.declineCheck.sampledAfterMs;
+    const readConfirmation = async () => {
+      const status = await readStatus();
+      return matchesRelease(status, floor) && confirmed(status) && await readReceipt(key) === undefined;
+    };
     const { outstanding: ticket, submitted } = current;
     // A read while the one decline request is still in flight must not
     // supersede its observation by starting another inventory scan.
-    if (current.declineGuard !== undefined || (state === false && !confirmed(current)) || current.lastCommitted === key.id ||
+    if ((state === false && !confirmed(current)) || current.lastCommitted === key.id ||
         await readReceipt(key) !== undefined) return false;
     const snapshot = await observe(authority, owner, current);
-    if (snapshot?.readyDecline !== true) return false;
+    if (snapshot?.readyDecline !== true || (release && release.lastDeclineGuard.topology !== storageTopology(snapshot))) return false;
     // After a lost reply this is strictly a read. A missing request cannot
     // be distinguished from one that is still in transit.
-    if (state === false) return confirmed(current) && confirmed(await authority.storageStatus(scope)) &&
-      await readReceipt(key) === undefined;
+    if (state === false) return readConfirmation();
     // An observation shared with an earlier reader can predate release.
     // Compare only owner timestamps before consuming the one withdrawal.
-    const { lastDeclineGuard: last, declineAfterMs: after } = current;
-    if (last !== undefined || after !== undefined) {
-      if (!last || after === undefined || !validSize(after) || !(Date.parse(snapshot.measuredAt) > after)) return false;
-      if (last.id === key.id && (last.result !== 'approval-won' || last.owner !== key.owner ||
-          last.revision !== key.revision || last.topology !== storageTopology(snapshot) || !approval.evidence ||
-          last.versionDigest !== createHash('sha256').update(declinedIntent(approval).result.key.version).digest('hex'))) return false;
-    }
+    if (!(Date.parse(snapshot.measuredAt) > floor)) return false;
     if (current.revision !== key.revision || typeof submitted !== 'boolean' ||
         (ticket === undefined ? !released(current) : !ticket || !id(ticket.token) || !Number.isFinite(Date.parse(ticket.expiresAt)) ||
           current.outstandingVersionDigest !== createHash('sha256').update(key.version).digest('hex') ||
@@ -753,7 +777,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
             expiresAt: ticket.expiresAt, observedSettlement: true }))) return false;
     // Inventory and owner reads can outlive a late application acknowledgement.
     // Check it again immediately before competing with claim on the ready row.
-    if (await readReceipt(key) !== undefined || !same(await authority.storageStatus(scope), current) ||
+    if (await readReceipt(key) !== undefined || !same(await readStatus(), current) ||
         !matchesApproval(approval, key) ||
         !update(key, row => {
           if (row.expires !== null || row.dispatched || row.outcome !== null || row.settling || row.rollback) return false;
@@ -762,8 +786,8 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
         })) return false;
     // Only the durable CAS winner can disclose this proof to the controller.
     await authority.settleStorage({ outcome: 'declined-ready', key, proof: withdrawal(key), snapshot: snapshot.id,
-      submitted, ...(ticket && { ticket }) });
-    return confirmed(await authority.storageStatus(scope)) && await readReceipt(key) === undefined;
+      submitted, ...(ticket && { ticket }), ...(release && { release: structuredClone(release) }) });
+    return readConfirmation();
   }
 
   async function recoverCommitted({ authority, successor, approval, readFence, key: input }: StorageRecoveryOptions): Promise<boolean> {

@@ -8,7 +8,7 @@ export {
   openStorageJournal, StorageJournalFullError, type StorageApproval, type StorageUnapprovedDecline, type StorageJournalOptions,
   type StorageJournalCapacity, type StorageDeclineOptions, type StorageRecoveryOptions, type StorageObligation, type TrustedJournal,
 } from './storage-journal.js';
-export type { StorageDeclineGuard, StorageDeclineGuardRequest, StorageJobKey, StorageRecovery } from './dto/storage.js';
+export type { StorageDeclineGuard, StorageDeclineGuardRequest, StorageDeclineRelease, StorageJobKey, StorageRecovery } from './dto/storage.js';
 /** Compare the physical destinations of an observation with the owner's guard. */
 export { storageTopology };
 

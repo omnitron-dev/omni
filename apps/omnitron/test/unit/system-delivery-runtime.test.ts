@@ -67,6 +67,41 @@ it.each([2, 3])('installs a physical shared Node with exact sealed bits for a %i
   await verifyOperatorRuntime(stage, proof);
 });
 
+it('reads sealed Node once per inspection and still independently opens the shared copy', async () => {
+  const proof = await fixture();
+  await installOperatorRuntime(stage, archive, proof);
+  const open = vi.spyOn(fs, 'open'), list = vi.spyOn(fs, 'readdir');
+  try {
+    for (let i = 1; i <= 2; i++) {
+      await verifyOperatorRuntime(stage, proof);
+      for (const file of ['node', 'runtime/node'])
+        expect(open.mock.calls.filter(([name]) => name === path.join(stage, file))).toHaveLength(i);
+      expect(list.mock.calls.filter(([name]) => name === path.join(stage, 'runtime'))).toHaveLength(i * 2);
+    }
+  } finally {
+    open.mockRestore();
+    list.mockRestore();
+  }
+});
+
+it('refuses an equal-sized Node replacement after the final inventory', async () => {
+  const proof = await fixture();
+  await installOperatorRuntime(stage, archive, proof);
+  const node = path.join(stage, 'runtime/node');
+  const real = fs.realpath.bind(fs);
+  const paths = vi.spyOn(fs, 'realpath').mockImplementation(async name => {
+    if (name === node) {
+      await fs.rename(node, node + '.old');
+      await fs.writeFile(node, nodeBytes, { mode: 0o744 });
+      await fs.chmod(node, 0o744);
+    }
+    return real(name);
+  });
+  try {
+    await expect(verifyOperatorRuntime(stage, proof)).rejects.toThrow('Node changed');
+  } finally { paths.mockRestore(); }
+});
+
 it('requires Linux x64 administrative staging and a checked private archive before creating any destination', async () => {
   const proof = await fixture();
   for (const change of [{ uid: 10 }, { arch: 'arm64' }, { platform: 'darwin' }]) {

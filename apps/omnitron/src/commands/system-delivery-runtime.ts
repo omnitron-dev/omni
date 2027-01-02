@@ -5,7 +5,7 @@ import { arch, platform, userInfo } from 'node:os';
 import path from 'node:path';
 
 import { assertFrozenDirectory, extractFrozenArchive } from '../release/frozen-installation.js';
-import { verifyRuntimeArtifact } from '../shared/runtime-artifact.js';
+import { inspectRuntimeArtifact } from '../shared/runtime-artifact.js';
 import { readOwnedServiceBytes, serviceReadFlags } from './service-record.js';
 
 interface Operator {
@@ -55,35 +55,40 @@ async function hashFile(file: string, uid: number, mode: number, limit: number) 
 
 // Native archives contain 0644 | sealed execute bits. A restrictive umask may
 // remove read access during extraction. Never follow a dependency link to chmod.
-async function checkTree(root: string, uid: number, installing: boolean) {
-  const pending = [root];
+function operatorEntries(root: string, uid: number) {
+  let entries = 0, bytes = 0n;
   const manifest = path.join(root, 'RUNTIME.json');
-  let entries = 0, bytes = 0;
-  while (pending.length) {
-    const file = pending.pop()!;
-    const stat = await fs.lstat(file);
-    if (stat.uid !== uid || ++entries > 200_001 || (file === root && !stat.isDirectory()))
+  return (file: string, stat: Readonly<BigIntStats>, link?: string) => {
+    if (stat.uid !== BigInt(uid) || ++entries > 200_001 || (file === root && !stat.isDirectory()))
       throw Error('Invalid operator tree root, owner or size');
     if (stat.isSymbolicLink()) {
-      const link = await fs.readlink(file);
-      if (stat.nlink !== 1 || path.isAbsolute(link) ||
+      if (!link || stat.nlink !== 1n || path.isAbsolute(link) ||
           !path.resolve(path.dirname(file), link).startsWith(root + path.sep))
         throw Error('Invalid operator dependency link');
-      continue;
+      return undefined;
     }
-    const directory = stat.isDirectory(), mode = stat.mode & 0o7777;
-    if ((!directory && (!stat.isFile() || stat.nlink !== 1 || stat.size > 268_435_456 ||
-        (bytes += stat.size) > 2 ** 31)) || (mode & 0o7022))
+    const directory = stat.isDirectory(), mode = Number(stat.mode & 0o7777n);
+    if ((!directory && (!stat.isFile() || stat.nlink !== 1n || stat.size > 268_435_456n ||
+        (bytes += stat.size) > 2n ** 31n)) || (mode & 0o7022))
       throw Error('Invalid operator tree entry');
-    // RUNTIME.json is the only regular file outside the native digest.
     if (file === manifest && (mode & 0o111)) throw Error('Executable operator manifest');
     const expected = directory ? 0o755 : 0o644 | (mode & 0o111);
-    if (mode !== expected) {
-      if (!installing) throw Error('Unexpected installed operator permissions');
+    return mode !== expected ? expected : undefined;
+  };
+}
+
+async function normalizeTree(root: string, uid: number) {
+  const pending = [root], check = operatorEntries(root, uid);
+  while (pending.length) {
+    const file = pending.pop()!;
+    const stat = await fs.lstat(file, { bigint: true });
+    const expected = check(file, stat, stat.isSymbolicLink() ? await fs.readlink(file) : undefined);
+    const directory = stat.isDirectory();
+    if (expected !== undefined) {
       const handle = await fs.open(file, serviceReadFlags | (directory ? constants.O_DIRECTORY : 0));
       try {
-        const current = await handle.stat();
-        if (current.dev !== stat.dev || current.ino !== stat.ino || current.mode !== stat.mode || current.uid !== uid)
+        const current = await handle.stat({ bigint: true });
+        if (current.dev !== stat.dev || current.ino !== stat.ino || current.mode !== stat.mode || current.uid !== BigInt(uid))
           throw Error('Operator entry changed before setting permissions');
         await handle.chmod(expected);
       } finally { await handle.close(); }
@@ -93,10 +98,19 @@ async function checkTree(root: string, uid: number, installing: boolean) {
 }
 
 async function checkRuntime(root: string, operator: Operator, uid: number, installing: boolean) {
-  await checkTree(root, uid, installing);
+  if (installing) await normalizeTree(root, uid);
+  const check = operatorEntries(root, uid);
+  let sealed: { bytes: number; sha256: string; identity: Readonly<BigIntStats> } | undefined;
+  if (await fs.realpath(root) !== root) throw Error('Unexpected operator runtime path');
   // The native verifier binds platform and architecture to this host. The
   // wrapper's Node version need not be the version used in the rehearsal.
-  const manifest = await verifyRuntimeArtifact(root, operator.operatorDigest);
+  const { manifest } = await inspectRuntimeArtifact(root, operator.operatorDigest, undefined, undefined, (name, stat, link) => {
+    if (check(path.join(root, name), stat, link) !== undefined) throw Error('Unexpected installed operator permissions');
+    if (name !== 'node') return undefined;
+    if (!stat.isFile() || !stat.size || (stat.mode & 0o7777n) !== 0o744n) throw Error('Invalid operator Node');
+    return digest => { sealed = { bytes: Number(stat.size), sha256: digest, identity: stat }; };
+  });
+  if (!sealed) throw Error('Missing sealed operator Node');
   if (!/^v\d+\.\d+\.\d+$/.test(manifest.nodeVersion) ||
       operator.builds.some(build => build.node !== manifest.nodeVersion || build.arch !== 'x64'))
     throw Error('Operator differs from the rehearsed Linux builds');
@@ -111,7 +125,10 @@ async function checkRuntime(root: string, operator: Operator, uid: number, insta
     throw Error('Invalid operator package count');
   const stamp = JSON.parse(readOwnedServiceBytes(build, uid, 16_384).toString('utf8'));
   if (stamp.dirty !== false || stamp.commit !== operator.operator) throw Error('Unexpected operator build stamp');
-  return hashFile(path.join(root, 'node'), uid, 0o744, 268_435_456);
+  const file = path.join(root, 'node');
+  if (await fs.realpath(file) !== file || !same(sealed.identity, await fs.lstat(file, { bigint: true })))
+    throw Error('Operator Node changed during verification');
+  return sealed;
 }
 
 /** The final identity check must run in the same turn as the caller's effect. */

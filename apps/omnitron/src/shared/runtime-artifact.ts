@@ -36,7 +36,12 @@ interface RuntimeEntry {
   before: Metadata;
   children?: string[];
   link?: string;
+  receive?: ((sha256: string) => void) | undefined;
 }
+
+// Additional read-only policy evaluated inside the existing byte audit.
+// A regular file may request an independent digest over the same chunks.
+type EntryAudit = (relative: string, stat: Readonly<BigIntStats>, link?: string) => ((sha256: string) => void) | undefined;
 
 /** Protocol 1 uses this prefix for regular-file bytes and this complete record for a link. */
 export function runtimeDigestRecord(relative: string, entry: { mode: number } | { link: string }): string {
@@ -44,7 +49,8 @@ export function runtimeDigestRecord(relative: string, entry: { mode: number } | 
 }
 
 /** The same walk owns byte admission and subsequent metadata freshness checks. */
-async function inspectTree(root: string, unchangedSince?: number, check?: RuntimeSnapshot | 'before-final-snapshot'): Promise<{ sha256: string; entries: RuntimeSnapshot }> {
+async function inspectTree(root: string, unchangedSince?: number, check?: RuntimeSnapshot | 'before-final-snapshot',
+  audit?: EntryAudit): Promise<{ sha256: string; entries: RuntimeSnapshot }> {
   const expected = check instanceof Map ? check : undefined;
   const digest = createHash('sha256'), entries: RuntimeSnapshot = new Map();
   const deadline = unchangedSince === undefined ? undefined : BigInt(Math.trunc(unchangedSince * 1_000_000));
@@ -58,8 +64,11 @@ async function inspectTree(root: string, unchangedSince?: number, check?: Runtim
     if (expected && (!expected.has(relative) || !same(expected.get(relative)!, before)))
       throw new Error(`Runtime entry changed after verification: ${relative || '.'}`);
     const entry: RuntimeEntry = { relative, absolute, stat, before };
+    if (audit && !stat.isSymbolicLink()) entry.receive = audit(relative, Object.freeze(stat));
     if (stat.isSymbolicLink()) {
-      const target = await fs.readlink(absolute), real = await fs.realpath(absolute);
+      const target = await fs.readlink(absolute);
+      if (audit) audit(relative, Object.freeze(stat), target);
+      const real = await fs.realpath(absolute);
       if (!real.startsWith(root + path.sep)) throw new Error(`Runtime dependency escapes its release: ${relative}`);
       entry.link = target;
     } else if (stat.isDirectory()) {
@@ -116,14 +125,17 @@ async function inspectTree(root: string, unchangedSince?: number, check?: Runtim
             length += bytesRead;
           }
           if (BigInt(length) !== entry.stat.size) throw new Error(`Runtime entry changed while reading: ${entry.relative}`);
+          entry.receive?.(createHash('sha256').update(buffer).digest('hex'));
           return buffer.subarray(0, length);
         }
         let length = 0;
+        const separate = entry.receive && createHash('sha256');
         for await (const chunk of handle.createReadStream({ autoClose: false, highWaterMark: 1024 * 1024,
           end: Number(entry.stat.size) - 1 })) {
-          digest.update(chunk); length += chunk.length;
+          digest.update(chunk); separate?.update(chunk); length += chunk.length;
         }
         if (BigInt(length) !== entry.stat.size) throw new Error(`Runtime entry changed while reading: ${entry.relative}`);
+        if (separate) entry.receive!(separate.digest('hex'));
       } finally { await handle.close(); }
       return undefined;
     };
@@ -215,7 +227,7 @@ export async function sealRuntimeArtifact(root: string, packages: number): Promi
  * Extra reads run after matching the digest and before the final snapshot.
  * Keep them side-effect free and consume their results only once inspection succeeds. */
 export async function inspectRuntimeArtifact(root: string, expectedHash?: string, unchangedSince?: number,
-  readDetails?: (directory: string) => Promise<void>): Promise<{
+  readDetails?: (directory: string) => Promise<void>, audit?: EntryAudit): Promise<{
   manifest: RuntimeArtifact; copyBytes: (blockSize: bigint) => bigint; assertUnchanged: () => Promise<void>;
 }> {
   root = await fs.realpath(root);
@@ -223,7 +235,7 @@ export async function inspectRuntimeArtifact(root: string, expectedHash?: string
   const manifest = await readRuntimeManifest(root);
   if (manifest.platform !== process.platform || manifest.arch !== process.arch ||
       (expectedHash && expectedHash !== manifest.sha256)) throw new Error('Runtime manifest does not match this release or host');
-  const inspected = await inspectTree(root, unchangedSince, 'before-final-snapshot');
+  const inspected = await inspectTree(root, unchangedSince, 'before-final-snapshot', audit);
   const manifestAfter = inspected.entries.get('RUNTIME.json');
   if (!manifestAfter || !same(manifestBefore, manifestAfter)) throw new Error('Runtime manifest changed during verification');
   if (inspected.sha256 !== manifest.sha256) throw new Error('Runtime files or dependencies changed after sealing; activation is refused');

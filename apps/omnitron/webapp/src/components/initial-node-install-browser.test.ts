@@ -6,7 +6,7 @@ import { withPrismSourceAliases } from '../../../scripts/console-source-aliases.
 import { browserAssets } from '../../../../../packages/prism/tests/fixtures/browser-assets.js';
 
 it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === '1')(
-  'keeps the target, error, action and confirmation readable by keyboard at double text size',
+  'keeps installation and platform update targets, actions and results readable by keyboard at double text size',
   async () => {
     const { build } = await import('vite');
     const { chromium } = await import('@playwright/test');
@@ -100,6 +100,48 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
       await press('Escape');
       await dialog.waitFor({ state: 'detached' });
       expect(await focused(trigger)).toBe(true);
+
+      await page.goto('about:blank');
+      await page.goto(origin + '#update');
+      await page.addStyleTag({ content: 'html { font-size: 200% !important; }' });
+      const node = page.getByRole('combobox', { name: /Remote node/ });
+      await node.waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      await press('Tab');
+      expect(await focused(node)).toBe(true);
+      await press('ArrowDown');
+      const option = page.getByRole('option', { name: /Example Linux staging/ });
+      await option.waitFor();
+      expect(await readable(option)).toBe(true);
+      await press('Enter');
+      await option.waitFor({ state: 'detached' });
+      expect(await readable(node)).toBe(true);
+      await press('Tab');
+      const review = button('Review update');
+      expect(await focused(review)).toBe(true);
+      await press('Enter');
+      const start = button('Update to 1.2.3');
+      await start.waitFor();
+      expect(await focused(button('Close'))).toBe(true);
+      const information = dialog.getByRole('region', { name: 'Update information' });
+      expect(await readable(dialog.getByText(/on Example Linux staging/))).toBe(true);
+      await press('Shift+Tab');
+      expect(await focused(dialog.locator('summary'))).toBe(true);
+      await press('Enter');
+      expect(await information.evaluate(n => n.scrollWidth <= n.clientWidth + 1)).toBe(true);
+      await press('Tab');
+      await press('Tab');
+      expect(await focused(start)).toBe(true);
+      expect(await readable(start)).toBe(true);
+      await press('Enter');
+      const verified = dialog.getByRole('status').filter({ hasText: 'Update verified' });
+      await verified.waitFor();
+      expect(await focused(dialog.getByRole('heading'))).toBe(true);
+      expect(await readable(verified)).toBe(true);
+      await press('Escape');
+      await dialog.waitFor({ state: 'detached' });
+      expect(await focused(review)).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       expect(errors).toEqual([]);
     } finally { await browser.close(); }
   }, 45_000);

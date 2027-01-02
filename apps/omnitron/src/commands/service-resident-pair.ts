@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { closeSync, fsyncSync, linkSync, lstatSync, openSync, renameSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -12,6 +12,7 @@ import { assertExecutionCapabilities } from '../daemon/execution-capabilities.js
 import { ExecutionJournal, writePrivateFile, writePrivateRecord } from '../daemon/execution-journal.js';
 import type { ExecutionHostService } from '../daemon/execution-host.js';
 import { executionDirectory } from '../daemon/execution-launcher.js';
+import { initialPairAnchor, initialPairSource, supervisionIdentity, type InitialPairSource } from '../daemon/initial-docker.js';
 import { assertManagedRuntime, managedJobPid, managedRuntimeFile, readManagedRuntime } from '../daemon/managed-runtime.js';
 import { PidManager } from '../daemon/pid-manager.js';
 import { privateControlClient } from '../daemon/private-control-client.js';
@@ -63,6 +64,13 @@ interface Receipt {
   selection: RuntimeSelection;
   record: string;
   units?: { count: number; apply: string; restore?: string };
+  origin?: InitialPairSource;
+  published?: string[];
+}
+
+function syncDirectory(dir: string) {
+  const handle = openSync(dir, 'r');
+  try { fsyncSync(handle); } finally { closeSync(handle); }
 }
 
 const sha = (input: Buffer | string) => createHash('sha256').update(input).digest('hex');
@@ -265,10 +273,14 @@ async function publishPair(action: string, request: ResidentPairRequest, review?
     const scope = backendSchemaScope(config);
     const pidFile = expandPath(config.pidFile);
     const units = user && userPairUnits(user, home, request.hostReview, owner, target, action, review);
+    const uid = process.getuid!();
+    const origin = user ? undefined : saved ? saved.origin : initialPairSource(home, uid);
+    const pinned = initialPairAnchor(home);
     // A retained transition can restore all these bytes without moving the
     // selector. A fresh host review must still own a distinct publication.
     const token = sha(JSON.stringify(['resident-pair-v2', request.hostReview, request.previousBackend ?? null,
-      home, process.getuid!(), process.getgid!(), anchor, pidFile, scope, initial, from, to, ...(units ? [units.binding] : [])]));
+      home, uid, process.getgid!(), anchor, pidFile, scope, initial, from, to,
+      ...(units ? [units.binding] : []), ...(origin ? [origin] : [])]));
     if (review !== undefined && review !== token) throw Error('The resident pair review no longer matches this installation');
     if (units) {
       const count = units.progress, history = saved?.units;
@@ -308,8 +320,8 @@ async function publishPair(action: string, request: ResidentPairRequest, review?
     const currentRecord = () => sha(read(activeFile));
     const guard = (expected: RuntimeSelection, record: string) => {
       units?.check();
-      if (units && !isDeepStrictEqual(expectedReceipt, receiptAt(file)))
-        throw Error('User pair receipt changed during publication');
+      if ((units || origin) && !isDeepStrictEqual(expectedReceipt, receiptAt(file)))
+        throw Error('Resident pair receipt changed during publication');
       if (!isDeepStrictEqual(anchor, registry()) || !isDeepStrictEqual(selection(), expected) || currentRecord() !== record)
         throw Error('Resident pair selection, registry or supervision record changed');
     };
@@ -319,8 +331,18 @@ async function publishPair(action: string, request: ResidentPairRequest, review?
         throw Error('The instance still has a running owner or backend');
       guard(expected, record);
     };
+    const confirmPublication = (active: PairBinding) => {
+      if (origin) {
+        const proof = initialPairSource(home, uid);
+        if (!proof || proof.intent !== origin.intent || proof.original !== origin.original ||
+            proof.first !== (active === from && origin.first) ||
+            ((!saved && expectedReceipt === original) && !isDeepStrictEqual(proof.source, origin.source)))
+          throw Error('Initial supervision publication changed');
+      }
+    };
     const result = (active: PairBinding, snapshot: RuntimeSelection): ResidentPairReview => {
       guard(snapshot, active.record);
+      confirmPublication(active);
       const commandId = units && action !== 'review'
         ? (active === to ? expectedReceipt?.units?.apply : expectedReceipt?.units?.restore) : undefined;
       if (units && action !== 'review' && !digest(commandId)) throw Error('Missing user pair terminal receipt');
@@ -333,6 +355,7 @@ async function publishPair(action: string, request: ResidentPairRequest, review?
         if (build.dirty !== false || !/^[a-f0-9]{40}$/.test(build.commit)) throw Error('Unverified system owner build');
         const entry = receiptAt(file);
         cold(snapshot, active.record);
+        confirmPublication(active);
         const ownerPid = await startOwner();
         await confirmUnclaimedOwner(ownerPid, build.commit);
         if (!isDeepStrictEqual(entry, receiptAt(file))) throw Error('Resident receipt changed during owner startup');
@@ -346,6 +369,8 @@ async function publishPair(action: string, request: ResidentPairRequest, review?
     const save = async (phase: Receipt['phase'], snapshot: RuntimeSelection, record: string) => {
       if (units) cold(snapshot, phase === 'publishing' && units.progress > 0 ? to.record : record);
       const entry: Receipt = { protocol: 1, phase, review: token, initial, selection: snapshot, record,
+        ...(origin && { origin, ...((phase === 'applied' || phase === 'restored') &&
+          { published: supervisionIdentity(activeFile, uid) }) }),
         ...(units && { units: { count: units.progress, apply: saved?.units?.apply ?? units.commandId!,
           ...(action === 'restore' && { restore: units.commandId! }) } }) };
       await writePrivateRecord(file, entry);
@@ -373,7 +398,31 @@ async function publishPair(action: string, request: ResidentPairRequest, review?
           await save('returning', snapshot, before);
         }
       }
-      if (before !== binding.record) await writePrivateFile(activeFile, contents);
+      if (before !== binding.record && origin?.first) {
+        // Older launchers require the first inode, even after a successful
+        // rollback. Stage the new bytes before taking the extra link. Both
+        // names are private and the services are stopped under the lease.
+        if (binding === to) {
+          const staged = retained(token) + '.next';
+          await writePrivateFile(staged, contents);
+          cold(snapshot, before);
+          if (!isDeepStrictEqual(initialPairSource(home, uid), origin) || sha(read(staged)) !== binding.record)
+            throw Error('Initial supervision predecessor changed');
+          linkSync(activeFile, pinned);
+          try {
+            syncDirectory(directory);
+            renameSync(staged, activeFile);
+          } catch (error) {
+            unlinkSync(pinned);
+            throw error;
+          }
+        } else {
+          if (!isDeepStrictEqual(supervisionIdentity(pinned, uid), origin.source) || sha(read(pinned)) !== origin.original)
+            throw Error('Initial supervision inode was not preserved');
+          renameSync(pinned, activeFile);
+        }
+        syncDirectory(directory);
+      } else if (before !== binding.record) await writePrivateFile(activeFile, contents);
       if (units && binding === to) {
         while (units.progress < 2) {
           cold(snapshot, binding.record);
@@ -392,6 +441,8 @@ async function publishPair(action: string, request: ResidentPairRequest, review?
       if (original) await writePrivateRecord(archived(original.review), original);
       await writePrivateFile(retained(token), bytes);
       if (sha(read(retained(token))) !== from.record) throw Error('Could not retain the resident pair predecessor');
+      cold(initial, from.record);
+      confirmPublication(from);
       await save('applying', initial, from.record);
       const chosen = await switchSelection(target, from.record);
       await save('publishing', chosen, from.record);
@@ -413,6 +464,23 @@ async function publishPair(action: string, request: ResidentPairRequest, review?
 
     // An interrupted apply can only be unwound. Accept the exact pre/post images
     // of a single pending CAS or rename, never a later unrelated selection.
+    // A process can stop between the private link and the atomic rename.
+    // Only undo that exact, still-cold, pre-publication alias. All normal
+    // reads continue requiring a single link.
+    if (origin?.first && saved.phase === 'publishing' && applied && isDeepStrictEqual(saved.selection, observed)) {
+      const s = lstatSync(activeFile, { bigint: true });
+      if (s.nlink === 2n) {
+        const other = lstatSync(pinned, { bigint: true });
+        assertResidentServicesStopped('system');
+        if (new PidManager(pidFile).isRunning() || new PidManager(path.join(source.directory, 'owner.pid')).isRunning() ||
+            !isDeepStrictEqual(anchor, registry()) || !isDeepStrictEqual(selection(), observed) ||
+            !isDeepStrictEqual(saved, receiptAt(file)) || !s.isFile() || s.uid !== BigInt(uid) || s.mode & 0o077n ||
+            other.dev !== s.dev || other.ino !== s.ino || !isDeepStrictEqual(origin.source, [s.dev, s.ino, s.birthtimeNs].map(String)))
+          throw Error('Unconfirmed initial supervision link');
+        unlinkSync(pinned);
+        syncDirectory(directory);
+      }
+    }
     const live = currentRecord();
     const same = isDeepStrictEqual(observed, saved.selection);
     let allowed: boolean;
@@ -441,6 +509,7 @@ async function publishPair(action: string, request: ResidentPairRequest, review?
     }
     if (!allowed || !(applied || returned)) throw Error('Unconfirmed resident pair recovery boundary');
     cold(observed, live);
+    if (saved.phase === 'applied') confirmPublication(to);
     if (saved.phase !== 'restoring' && saved.phase !== 'returning') await save('restoring', observed, live);
     const restored = await switchSelection(backend, live);
     await save('returning', restored, live);

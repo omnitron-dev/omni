@@ -1,5 +1,6 @@
 import { Can, useAccess } from 'src/auth/access';
 import { ManagedFleetRollout } from './managed-fleet-rollout';
+import { PlatformUpdates } from './platform-updates';
 /**
  * Upgrading the fleet — many machines, one decision.
  *
@@ -100,8 +101,12 @@ export function FleetRollout({ nodes, onSettled }: { nodes: INodeWithStatus[]; o
   const canPlan = can('OmnitronNodes.planKernelRollout');
   const canApply = can('OmnitronNodes.startKernelRollout');
   const canReconcile = can('OmnitronNodes.reconcileKernelRollout');
+  const canUpdate = can('OmnitronNodes.startPlatformUpdate');
   return (
     <Stack spacing={1}>
+      {snapshot?.role === 'admin' && snapshot.userId && can('OmnitronNodes.getPlatformUpdate') &&
+        <PlatformUpdates key={JSON.stringify([snapshot.userId, canUpdate])} operator={snapshot.userId}
+          nodes={nodes} canUpdate={canUpdate} onSettled={onSettled} />}
       {can('OmnitronNodes.getKernelRollout') && <ManagedFleetRollout
         key={JSON.stringify([snapshot?.userId, canPlan, canApply, canReconcile])} nodes={nodes}
         canPlan={canPlan} canApply={canApply} canReconcile={canReconcile} onSettled={onSettled} />}

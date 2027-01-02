@@ -7,7 +7,7 @@ import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
 import { assertRestartOwnerDefaults, readRestartConfiguration, restartConfigurationDigest, restartIntentDigest,
   restartLaunchIntent, saveRestartConfiguration } from '../project/runtime-restart.js';
 import { isControlPlaneWorkspace } from '../project/workspace-kind.js';
-import { directPairConfiguration } from '../shared/dto/runtime-update.js';
+import { directPairConfiguration, emptySystemPair } from '../shared/dto/runtime-update.js';
 import { stackExecutionKey } from '../shared/dto/stack-execution.js';
 import type { RuntimeRestartConfiguration, RuntimeUpdateIdentity, RuntimeUpdatePhase,
   RuntimeUpdatePlan, RuntimeUpdateStack } from '../shared/dto/runtime-update.js';
@@ -18,7 +18,7 @@ import { RuntimeObservationConflict, RuntimeObservationUnconfirmed } from './run
 import { readRuntimeUpdateReceipt, runtimeUpdatePlanDigest } from './runtime-update.js';
 import { admitRestartOnce, assertReviewedBoot, observeRestartProbe } from './runtime-update-host.js';
 import { pairProjectBindings } from './system-pair-projects.js';
-import { reviewSystemPairStack } from './system-pair-update-observation.js';
+import { assertNoSystemPairConsole, reviewSystemPairStack } from './system-pair-update-observation.js';
 
 export type SystemPairAdmissionControl = Pick<BackendControlService, 'status' | 'runtimeRestartReview' |
   'runtimeRestartPrepare' | 'runtimeRestartRelease' | 'runtimeRestart'>;
@@ -63,11 +63,12 @@ function assertPlan(plan: RuntimeUpdatePlan, scope: Manager, initial = false) {
     throw new RuntimeObservationConflict('The restart review belongs to another service manager');
   if (!pair || !hash(pair.hostReview) || !hash(pair.residentReview) || !hash(pair.nativeReview) ||
       !path.isAbsolute(plan.instance) || path.resolve(plan.instance) !== plan.instance ||
-      plan.protocol !== 1 || plan.stackAdmissionProtocol !== 1 || plan.infrastructure.coldStackAdmissionProtocol !== 1 ||
+      plan.protocol !== 1 || (plan.stacks.length ? plan.stackAdmissionProtocol !== 1 || pair.emptySystem !== undefined : !emptySystemPair(plan)) ||
+      plan.infrastructure.coldStackAdmissionProtocol !== 1 ||
       plan.infrastructure.runtimeRestartProtocol !== 1 || !hash(plan.target.artifact) || !revision(plan.target.commit) ||
       plan.before.console !== null || plan.before.consoleCommit !== null || plan.consolePublication || plan.consoleReservation ||
       !Array.isArray(plan.watches) || plan.watches.length || !Array.isArray(plan.backupOperations) || plan.backupOperations.length !== 0 ||
-      plan.stacks.length < 1 || plan.stacks.length > 1000 || plan.stacks.some(stack => stack.preservationRenewal))
+      plan.stacks.length > 1000 || plan.stacks.some(stack => stack.preservationRenewal))
     throw new RuntimeObservationConflict('Expected a reviewed system pair with no watches or active backups');
   const unbound = initial && pair.restartSha256 === '' && pair.intentSha256 === '';
   if ((pair.direct === true) !== (plan.before.owner === plan.before.backend))
@@ -123,7 +124,7 @@ function bindConfiguration(plan: RuntimeUpdatePlan, configuration: RuntimeRestar
   if (configuration.protocol !== 1 || configuration.ownerId !== identity.ownerId ||
       configuration.inventoryDigest !== identity.processInventory!.digest || !hash(configuration.registryDigest) ||
       !Array.isArray(configuration.projects) || !Array.isArray(configuration.stacks) ||
-      configuration.stacks.length !== plan.stacks.length)
+      configuration.stacks.length !== plan.stacks.length || (pair.emptySystem && configuration.projects.length))
     throw new RuntimeObservationConflict('The private review differs from the reviewed execution inventory');
   const projects = new Map(configuration.projects);
   const immutable = pairProjectBindings(plan);
@@ -226,6 +227,27 @@ async function assertRegisteredStartup(plan: RuntimeUpdatePlan, watchConfig: IEc
   const { loadRegisteredStartupEcosystem } = await import('./startup-config.js');
   if (existsSync(path.join(plan.instance, 'projects/registry.json')))
     throw new RuntimeObservationConflict('Legacy project import must be resolved before the system transition');
+  if (plan.systemPair?.emptySystem) {
+    // A returning controller with no stack admission boots the normal
+    // fallback. Prove both the durable catalogue and that exact fallback
+    // without importing a newly arrived executable configuration.
+    const { ProjectRegistry } = await import('../project/registry.js');
+    const { CONFIG_FILE_NAMES } = await import('../config/loader.js');
+    const { defineEcosystem } = await import('../config/define-ecosystem.js');
+    const { readSavedDaemonConfig } = await import('../config/saved.js');
+    const saved = readSavedDaemonConfig(path.join(plan.instance, 'config.json'));
+    if (saved?.role !== 'slave' || saved.initialized !== true || saved.executionHost?.enabled !== true ||
+        saved.webapp || saved.cluster?.enabled || CONFIG_FILE_NAMES.some(name => existsSync(path.join(managed.cwd, name))) ||
+        !isDeepStrictEqual(defineEcosystem({ apps: [] }), watchConfig))
+      throw new RuntimeObservationConflict('Dedicated system startup requires an empty standalone service configuration');
+    ProjectRegistry.withRecoveryCatalogue(path.join(plan.instance, 'data/daemon-state.db'),
+      { lifecycle: true, operationsCertifiedAt: new Date().toISOString() }, (record, projects, rows) => {
+        if (record.registryDigest !== digest || projects.length || rows.length || !hash(record.operationDigest))
+          throw new RuntimeObservationConflict('Dedicated system startup requires a vacant project and operation catalogue');
+      });
+    await assertNoSystemPairConsole(plan.instance, watchConfig);
+    return;
+  }
   const registered = await loadRegisteredStartupEcosystem(managed.cwd, { home: plan.instance, digest });
   // Use the same wire representation as the private restart digest. Omitted
   // optional fields disappear on transport, but property order is significant.
@@ -277,7 +299,8 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl, s
     }, false, () => {});
     stage?.('restart-binding');
     const bound = bindConfiguration(plan, configuration, live, replacement !== undefined, observed);
-    if (!replacement) await assertRegisteredStartup(plan, configuration.watchConfig, configuration.registryDigest);
+    if (!replacement || plan.systemPair?.emptySystem)
+      await assertRegisteredStartup(plan, configuration.watchConfig, configuration.registryDigest);
     await observeRestartProbe(probe, readStatus, async () => {}, false, () => {});
     return { bound, configuration };
   };

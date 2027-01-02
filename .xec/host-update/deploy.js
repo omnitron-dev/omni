@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { archiveTiming, receiverInspectionTiming } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
-import { pairPreviewSource, previewBootProof, requirePreviewBoot, sealRequest, sealResult } from '../../apps/omnitron/src/shared/system-preview.ts';
+import { checkedEmptyPairPreview, pairPreviewSource, previewBootProof, requirePreviewBoot, sealRequest, sealResult } from '../../apps/omnitron/src/shared/system-preview.ts';
 import { readOwnedServiceBytes } from '../../apps/omnitron/src/commands/service-record.ts';
 import { deliveryRecipient, platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
 import { parseStrict } from '../../apps/omnitron/data/operations/recovery-observations.js';
@@ -15,6 +15,7 @@ import { saveEvidence } from '../evidence.js';
 import { prepareDelivery } from '../commands/host-delivery.js';
 import { certifiedHost, digest, inventory, requireHostHealth, uuid, verifyStage } from './inventory.js';
 import { directInputs, hostPlan, receiverQualification } from './plan.js';
+import { compareStackReviews } from './stack-reviews.js';
 import { verifyOperator } from './operator.js';
 import { renewSealedStack, checkRenewalCompletion } from './revalidation.js';
 import { historicalRelocation } from './relocation.js';
@@ -484,6 +485,23 @@ async function receiverRequest(root, p, home = OMNITRON_HOME) {
   };
 }
 
+function initialReceiverRequest(p, a, c) {
+  const { nodeId, requestId, targetCommit, receiverArtifact, endpointSha256, sshFingerprint } = p;
+  if (receiverArtifact !== c.runtime || targetCommit !== c.commit || a.runtime === c.runtime)
+    throw Error('Initial receiver must match the exact candidate and replace the previous runtime');
+  return {
+    installTimeout: archiveTiming('receiver', c.bytes).client,
+    command: op => fleet('initial-receiver', op, nodeId, '--request-id', requestId, '--previous-commit', a.commit,
+      '--previous-artifact', a.runtime, '--target-commit', targetCommit, '--receiver-artifact', receiverArtifact,
+      '--endpoint', endpointSha256, '--fingerprint', sshFingerprint),
+    check(reply, phase) {
+      if (!same(reply, { phase, nodeId, requestId, previousCommit: a.commit, previousArtifact: a.runtime,
+        targetCommit, receiverArtifact, activationAuthorized: false }))
+        throw Error('Unconfirmed initial receiver ' + phase + ' receipt');
+    },
+  };
+}
+
 async function preflight(p, s) {
   const builds = await directInputs(p, s);
   const [a, c] = builds;
@@ -492,7 +510,7 @@ async function preflight(p, s) {
     status: await s.call(['remote', 'status', p.nodeId, '--health'], budget()), node: p.nodeId, previous: a.commit,
   }), ({ status }, host) => {
     receiverQualification(status, a, c);
-    if (!same(host.stacks, p.stacks) || !host.apps.length || host.version === p.version)
+    if (!same(host.stacks, p.stacks) || (!host.apps.length !== !p.stacks.length) || host.version === p.version)
       throw Error('Unexpected starting version or running stacks');
     const unknown = host.stacks.filter(k => host.apps.some(app =>
       app.name.startsWith(k + '/') && app.origin.state === 'unreported'));
@@ -511,7 +529,24 @@ async function preview(p, operator, directory, services, preflightBuilds, sample
     const [project, stack] = key.split('/');
     return pairPreviewSource({ project, stack }, host.apps.filter(app => app.name.startsWith(key + '/'))).source;
   };
-  let revision;
+  const saveReports = async reports => {
+    for (const row of reports) {
+      const file = path.join(directory, 'preview-' + stackReview.length + '.json');
+      await saveEvidence(file, row);
+      stackReview.push(file);
+    }
+  };
+  let revision, empty;
+  if (!p.stacks.length) {
+    const result = await services.call(fleet('system-preview', operator.inboxId, '--manifest', operator.manifest,
+      '--review', operator.review, '--empty'), 1_260_000);
+    empty = checkedEmptyPairPreview(result, preflightBuilds.map(build => build.runtime));
+    if (!same(sample.apps, []) || !same(sample.stacks, []) || empty.reports.some(row =>
+        row.ownerId !== sample.ownerId || row.epoch !== sample.epoch))
+      throw Error('The empty preview differs from the admitted owner or workload');
+    revision = empty.revision;
+    await saveReports(empty.reports);
+  }
   for (const key of p.stacks) {
     const [project, stack] = key.split('/');
     const result = await services.call(fleet('system-preview', operator.inboxId, '--manifest', operator.manifest,
@@ -527,11 +562,7 @@ async function preview(p, operator, directory, services, preflightBuilds, sample
     });
     requirePreviewBoot(boot.data, source(key, sample));
     proofs.set(key, boot.data);
-    for (const row of result.reports) {
-      const file = path.join(directory, 'preview-' + stackReview.length + '.json');
-      await saveEvidence(file, row);
-      stackReview.push(file);
-    }
+    await saveReports(result.reports);
   }
   const checked = await (services.plan ?? hostPlan)(p.version, {
     node: p.nodeId, scope: 'system', rollout: p.requestId, direct: true, save: true,
@@ -548,6 +579,9 @@ async function preview(p, operator, directory, services, preflightBuilds, sample
       p.handoffIntent && (!Number.isSafeInteger(checked.plan.qualification.verifiedJob) || checked.plan.qualification.verifiedJob < 1) ||
       !same(checked.plan.host.stacks, p.stacks) || checked.plan.host.nodeId !== p.nodeId)
     throw Error('The fresh, independently rechecked deployment plan differs');
+  if (empty && (!same(checked.plan.host, sample) || !same(checked.plan.pair.stackReviews,
+      await compareStackReviews(sample, checked.plan.pair, empty.reports, preflightBuilds[0].runtime))))
+    throw Error('The reviewed empty system changed before delivery');
   for (const [key, proof] of proofs) requirePreviewBoot(proof, source(key, checked.plan.host));
   return { revision, hostReview: checked.digest, planReview: checked.delivery.sha256,
     applications: checked.plan.host.apps.length, containers: checked.plan.pair.stackReviews.resources.containers.length };
@@ -567,6 +601,8 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
   const history = path.join(directory, 'operation.json');
   const transition = path.join(directory, 'transition.json');
   const policy = hash(initial);
+  if (services.consolePolicy !== undefined && policy !== services.consolePolicy)
+    throw Error('The qualified platform update changed');
   const authorize = async () => {
     signal?.throwIfAborted();
     if (hash(await read(file)) !== policy)
@@ -693,6 +729,8 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
     };
     const activate = async () => {
       const { plan, review } = log;
+      if (!p.stacks.length ? review.applications !== 0 || review.containers !== 0 : !review.applications)
+        throw Error('The delivered workload differs from the deployment policy');
       const original = !Object.hasOwn(plan, 'sourceUnits') && await originalUnits(p, log, services.home);
       const sourceUnits = original ? original.pair : plan.sourceUnits;
       if (!sourceUnits || !same(sourceUnits, unitPair(sourceUnits)) ||
@@ -765,8 +803,12 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
     };
     if (log?.plan?.verified) return activate();
     const { a, c, sample, builds, operatorBytes } = await (services.preflight ?? preflight)(p, observations);
+    services.confirmSource?.(a.commit, hash(sample), a.runtime);
     checkReleaseTrees(sample.apps, p.releaseTrees);
-    const receiver = p.receiverInstall && await receiverRequest(root, p, services.home);
+    const receiver = p.initialReceiver ? initialReceiverRequest(p, a, c) :
+      p.receiverInstall && await receiverRequest(root, p, services.home);
+    if (p.initialReceiver && !dryRun && !log?.receiverRequested && !services.consolePolicy)
+      throw Error('Request the initial receiver upgrade through Console');
     if (log?.receiverConflict) throw Error('Conflicting receiver installation receipt requires reconciliation');
     if (receiver && !log?.receiverRequested)
       receiver.check(await inspect(receiver.command('review'), 1_800_000), 'reviewed');
@@ -786,7 +828,7 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
       let needsInspection = log.receiverRequested;
       if (!log.receiverRequested) {
         await pin();
-        await receiverRequest(root, p, services.home);
+        if (p.receiverInstall) await receiverRequest(root, p, services.home);
         signal?.throwIfAborted();
         await record({ receiverRequested: true, phase: 'receiver-requested' });
         let reply;
@@ -794,7 +836,7 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
         catch {
           signal?.throwIfAborted();
           needsInspection = true;
-          progress('Inspecting original passive receiver installation ' + p.receiverInstall.inboxId);
+          progress('Inspecting original passive receiver installation ' + (p.receiverInstall?.inboxId ?? requestId));
         }
         if (!needsInspection) {
           try { receiver.check(reply, 'installed'); }

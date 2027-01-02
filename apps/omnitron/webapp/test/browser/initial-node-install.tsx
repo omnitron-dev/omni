@@ -5,6 +5,7 @@ import { omnitronTheme } from '@omnitron-dev/prism/identity';
 import { Button } from '@omnitron-dev/prism/ui';
 import type { INodeWithStatus } from '@omnitron-dev/omnitron/dto/services';
 import { InitialInstallDialog } from '../../src/components/initial-node-install';
+import { PlatformUpdates } from '../../src/components/platform-updates';
 import '@fontsource/inter/400.css';
 import '@fontsource/inter/500.css';
 import '@fontsource/inter/600.css';
@@ -17,6 +18,7 @@ const node: INodeWithStatus = {
 };
 function Fixture() {
   const [open, setOpen] = useState(false);
+  if (location.hash === '#update') return <PlatformUpdates operator="operator" canUpdate nodes={[node]} />;
   return <>
     <Button onClick={() => setOpen(true)}>Open installation</Button>
     {open && <InitialInstallDialog node={node} available operator="operator" onClose={() => setOpen(false)} onVerified={() => {}} />}

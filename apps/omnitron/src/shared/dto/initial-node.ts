@@ -13,3 +13,21 @@ export interface InitialNodeInstall {
   retryable?: boolean;
   roles?: { ownerPid: number; guardianPid: number; backendPid: number };
 }
+
+/** A passive administrative extension of one verified first installation. */
+export interface InitialReceiverRequest {
+  operation: 'review' | 'install' | 'inspect';
+  nodeId: string;
+  requestId: string;
+  previousCommit: string;
+  previousArtifact: string;
+  targetCommit: string;
+  receiverArtifact: string;
+  endpoint: string;
+  fingerprint: string;
+}
+
+export type InitialReceiverReceipt = Omit<InitialReceiverRequest, 'operation' | 'endpoint' | 'fingerprint'> & {
+  phase: 'reviewed' | 'installed';
+  activationAuthorized: false;
+};

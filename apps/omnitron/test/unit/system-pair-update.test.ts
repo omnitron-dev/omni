@@ -16,6 +16,8 @@ import type { ExecutionSnapshot } from '../../src/daemon/execution-host.js';
 import type { UserLifecycleLease, UserLifecycleResult } from '../../src/commands/user-pair-journal.js';
 import type { RuntimeUpdateStatusObservation } from '../../src/shared/dto/runtime-update.js';
 import { fixture, sha } from './system-pair-fixture.js';
+import { openSqliteDatabase } from '@omnitron-dev/titan-database/sqlite';
+import { emptySystemIntent } from '../../src/shared/system-preview.js';
 
 const live = vi.hoisted(() => ({
   scope: 'system',
@@ -84,7 +86,7 @@ function system() {
           coldStackAdmissionProtocol: 1, runtimeRestartProtocol: 1,
           ...(args[2] === plan.target.artifact && { directPairRestartProtocol: behavior.directPairRestartProtocol }),
           infrastructure: { coverage: 'reviewed-declarations', containers: [],
-            intentDigest: behavior.reverseMismatch && args[2] === plan.before.backend ? sha('4') : sha('5') } } as T;
+            intentDigest: behavior.reverseMismatch && args[2] === plan.before.backend ? sha('4') : plan.infrastructure.digest } } as T;
       }
       if (args[0] !== 'stack' || !args.includes('--dry-run')) throw Error('Unexpected CLI invocation');
       const stack = registry.targets.find(item => item.project === args[2] && item.stack === args[3])!;
@@ -107,13 +109,14 @@ function system() {
       start: async (_, direction) => {
         expect(stopped).toBe(true);
         const batch = await readColdBatch(home);
-        trace.push('start ' + direction + ' ' + batch?.ownerArtifact[0] + '/' + batch?.artifact[0]);
+        if (!registry.targets.length) expect(batch).toBeNull();
+        trace.push('start ' + direction + (batch ? ' ' + batch.ownerArtifact[0] + '/' + batch.artifact[0] : ' empty'));
         if (direction === 'target' && behavior.failure === 'before') throw Error('The candidate installation failed');
         change(direction);
         if (options.previousBackend) state.live.revision = plan.before.revision;
         behavior.revision++;
-        state.live.retiredPids = [state.live.guardianPid, state.live.backendPid, 31, 32].sort((a, b) => a - b);
-        registry.targets[0]!.apps[0]!.status = direction === 'target' && behavior.failure === 'crashed' ? 'crashed' : 'online';
+        state.live.retiredPids = [state.live.guardianPid, state.live.backendPid, ...(registry.targets.length ? [31, 32] : [])].sort((a, b) => a - b);
+        if (registry.targets.length) registry.targets[0]!.apps[0]!.status = direction === 'target' && behavior.failure === 'crashed' ? 'crashed' : 'online';
         for (const stack of registry.targets) stack.apps[0]!.generation = stack.project + '-' + direction;
         stopped = false;
         if (direction === 'target' && behavior.failure === 'lost') throw new RuntimeObservationUnconfirmed('Lost start reply');
@@ -180,7 +183,7 @@ function directSystem() {
   const start = host.options.native.start;
   host.options.native.start = async (plan, direction) => {
     const boot = await readColdBatch(home);
-    expect(boot?.configuration).toBe(direction === 'target' ? plan.systemPair!.restartSha256 : undefined);
+    expect(boot?.configuration).toBe(direction === 'target' && !plan.systemPair!.emptySystem ? plan.systemPair!.restartSha256 : undefined);
     await start(plan, direction);
     for (const stack of host.configuration.stacks) {
       for (const app of stack.launches) {
@@ -191,6 +194,64 @@ function directSystem() {
   };
   return host;
 }
+
+async function dedicatedSystem() {
+  const host = directSystem();
+  host.options.stackReviews = [];
+  host.registry.targets = [];
+  host.configuration.projects = [];
+  host.configuration.stacks = [];
+  host.configuration.registryDigest = createHash('sha256').update('[]').digest('hex');
+  host.plan.infrastructure.digest = emptySystemIntent;
+  host.live.retiredPids = [host.live.guardianPid, host.live.backendPid];
+  await fs.mkdir(path.join(home, 'data'));
+  await fs.writeFile(path.join(home, 'config.json'), JSON.stringify({
+    initialized: true, role: 'slave', executionHost: { enabled: true },
+  }), { mode: 0o600 });
+  const file = path.join(home, 'data/daemon-state.db');
+  const db = openSqliteDatabase(file);
+  try {
+    db.exec('CREATE TABLE projects (name, path, config_hash, added_at, last_seen); CREATE TABLE state_kv (key, value)');
+  } finally { db.close(); }
+  await fs.chmod(file, 0o600);
+  return host;
+}
+
+it('updates and returns all three dedicated roles with private admission and no stack batch', async () => {
+  const host = await dedicatedSystem();
+  const { digest, plan } = await host.prepare();
+  expect(plan.systemPair).toMatchObject({ direct: true, emptySystem: true });
+  expect(plan.stackAdmissionProtocol).toBeUndefined();
+  await expect(host.execute('apply', digest)).resolves.toMatchObject({ phase: 'accepted',
+    acceptance: { backend: sha('c'), guardian: sha('c'), owner: sha('c'), stacks: [] } });
+  await expect(host.execute('recover', digest)).resolves.toMatchObject({ phase: 'rolled-back',
+    acceptance: { backend: sha('a'), guardian: sha('a'), owner: sha('a'), stacks: [] } });
+  expect(host.control.runtimeRestartPrepare).toHaveBeenCalledOnce();
+  expect(host.hold).toHaveBeenCalledOnce();
+  expect(host.trace).toEqual(['stop incumbent', 'start target empty', 'stop target', 'start previous empty']);
+}, 20_000);
+
+it.each(['project', 'launch', 'journal', 'worker', 'intent', 'catalogue', 'role', 'mode'])(
+  'refuses a changed dedicated %s before retirement', async fault => {
+    const host = await dedicatedSystem();
+    const { digest } = await host.prepare();
+    if (fault === 'project') host.configuration.projects.push(fixture(home).configuration.projects[0]!);
+    if (fault === 'launch') await fs.writeFile(path.join(home, 'omnitron.config.mjs'), '');
+    if (fault === 'journal' || fault === 'catalogue') {
+      const db = openSqliteDatabase(path.join(home, 'data/daemon-state.db'));
+      try {
+        db.prepare('INSERT INTO state_kv VALUES (?, ?)').run(fault === 'journal'
+          ? 'execution.operation.active' : 'lifecycle:local-release:shop', '{"protocol":1,"claims":{"active":"task"}}');
+      } finally { db.close(); }
+    }
+    if (fault === 'worker') host.live.retiredPids.push(177);
+    if (fault === 'intent') host.plan.infrastructure.digest = sha('8');
+    if (fault === 'role') host.live.backend = sha('b');
+    if (fault === 'mode') host.options.previousBackend = sha('f');
+    await expect(host.execute('apply', digest)).rejects.toThrow();
+    expect(host.trace).toEqual([]);
+    expect(host.control.runtimeRestartPrepare).not.toHaveBeenCalled();
+  });
 
 it.each([undefined, 0, 2])('refuses a direct target without the exact restart capability (%s) before stopping', async protocol => {
   const host = directSystem();

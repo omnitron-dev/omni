@@ -431,14 +431,12 @@ export interface NativeLegacyStageFence {
   timeoutMs: number;
 }
 
-export interface FleetPreviewRequest {
+export type FleetPreviewRequest = {
   operation: 'preview';
   inboxId: string;
   manifest: string;
   review: string;
-  project: string;
-  stack: string;
-}
+} & ({ project: string; stack: string } | { empty: true });
 
 export interface FleetDeliveryRequest {
   operation: 'review' | 'operator' | 'plan' | 'inspect' | 'inbox-status';

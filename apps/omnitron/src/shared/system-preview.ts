@@ -28,6 +28,40 @@ export const previewBootProof = z.strictObject({
 const result = z.strictObject({ revision: z.int().positive().max(Number.MAX_SAFE_INTEGER - 2),
   reports: z.tuple([preview, preview]), boot: previewBootProof.optional() });
 
+// The native intent also covers resources without a container or a database ID.
+export const emptySystemIntent = createHash('sha256')
+  .update(JSON.stringify({ protocol: 1, infrastructure: [], managedDatabase: false })).digest('hex');
+
+// These lists come from the receiver. Absence of a list never proves vacancy.
+const emptySystem = z.strictObject({
+  kind: z.literal('empty-system'), checkedAt: z.iso.datetime(), ownerId: z.guid(), epoch: z.int().positive(),
+  apps: z.tuple([]), stacks: z.tuple([]), projects: z.tuple([]), assignments: z.tuple([]), backupOperations: z.tuple([]),
+  backupWindow: z.strictObject({
+    target: digest, minutes: z.literal(15),
+    infrastructure: z.strictObject({
+      digest: z.literal(emptySystemIntent), schemaScope: z.literal('node'), database: z.null(), containers: z.tuple([]),
+      coldStackAdmissionProtocol: z.literal(1), runtimeRestartProtocol: z.literal(1),
+    }),
+  }),
+});
+const emptyReports = z.tuple([emptySystem, emptySystem]).refine(([a, b]) =>
+  a.ownerId === b.ownerId && a.epoch === b.epoch && a.backupWindow.target !== b.backupWindow.target,
+  'The runtime previews must identify one empty system and two distinct runtimes');
+const emptyResult = z.strictObject({ revision: result.shape.revision, reports: emptyReports });
+
+export function checkedEmptyReports(data: unknown, artifacts: [string, string]) {
+  const reports = emptyReports.parse(data);
+  if (reports.some((item, i) => item.backupWindow.target !== artifacts[i]))
+    throw Error('The empty system previews differ from the reviewed runtime pair');
+  return reports;
+}
+
+export function checkedEmptyPairPreview(data: unknown, artifacts?: [string, string]) {
+  const parsed = emptyResult.parse(data);
+  if (artifacts) checkedEmptyReports(parsed.reports, artifacts);
+  return parsed;
+}
+
 const identity = z.object({ releaseId: previewComponent, manifestSha256: digest });
 const launch = z.object({ name: z.string(), generation: z.guid(), origin: z.discriminatedUnion('state', [
   z.object({ state: z.literal('unreported') }),

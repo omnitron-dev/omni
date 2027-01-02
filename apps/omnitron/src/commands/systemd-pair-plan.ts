@@ -1,4 +1,6 @@
 import { pairCompilers } from '../shared/system-pair-compilers.js';
+import { emptySystemPair } from '../shared/dto/runtime-update.js';
+import { emptySystemIntent } from '../shared/system-preview.js';
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -85,11 +87,12 @@ const schema = z.discriminatedUnion('schema', [
   z.strictObject({
     schema: z.literal(5),
     ...z.strictObject(hostFields).omit({ ownerBaseline: true, backendPublication: true, backendQualification: true }).shape,
-    host: hostFields.host.omit({ versions: true }),
+    host: hostFields.host.omit({ versions: true }).extend({ stacks: z.array(scope).max(1000), apps: z.array(application) }),
     pair: z.strictObject({
       ...z.strictObject(pairFields).omit({ fleet: true }).shape, stage: fleet,
       stackReviews: pairFields.stackReviews.extend({
         runtimes: z.array(pairFields.stackReviews.shape.runtimes.element).length(2),
+        stacks: z.array(pairFields.stackReviews.shape.stacks.element),
       }),
     }),
   }),
@@ -166,6 +169,12 @@ export function parsePairPlan(plan: unknown, hostReview: string): PairPlan {
     Object.values(target).every(value => value === c.runtime), 'inconsistent Fleet transitions or role bindings');
   const { containers, database } = stackReviews.resources;
   const infrastructureDigest = stackReviews.runtimes.at(-1)!.intent;
+  if (!host.apps.length) {
+    requirePlan(assessment.schema === 5 && !host.stacks.length && !stackReviews.stacks.length && pair.projects === undefined &&
+      stackReviews.resources.schemaScope === 'node' && database === null && !containers.length &&
+      stackReviews.windowMinutes === 15 && infrastructureDigest === emptySystemIntent,
+    'a dedicated system requires an empty direct inventory');
+  }
   requirePlan(unique(containers.map(item => item.name)) && unique([database, ...containers.map(item => item.id)]) &&
     isDeepStrictEqual(stackReviews.runtimes.map(item => item.runtime), builds.map(item => item.runtime)) &&
     stackReviews.runtimes.at(-2)!.intent === infrastructureDigest, 'inconsistent retained infrastructure');
@@ -294,7 +303,9 @@ export function assertPairPlan(binding: PairPlan, plan: RuntimeUpdatePlan): void
       request.backend === request.target && binding.backendCommit === binding.targetCommit &&
       isDeepStrictEqual(plan.configuration, { basis: 'retained-next-start', sha256: systemPair?.restartSha256 }),
   'the retained launch does not match the reviewed backend handoff');
-  requirePlan(plan.protocol === 1 && plan.stackAdmissionProtocol === 1 && systemPair?.hostReview === hostReview &&
+  requirePlan(plan.protocol === 1 && (binding.apps.length
+    ? plan.stackAdmissionProtocol === 1 && systemPair?.emptySystem === undefined
+    : emptySystemPair(plan)) && systemPair?.hostReview === hostReview &&
     isDeepStrictEqual(systemPair.projects, binding.projects) &&
     [systemPair.nativeReview, systemPair.residentReview, systemPair.restartSha256, systemPair.intentSha256].every(hash) &&
     !plan.consolePublication && !plan.consoleReservation && before.console === null && before.consoleCommit === null &&

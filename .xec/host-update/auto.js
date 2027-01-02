@@ -57,7 +57,8 @@ function verifyJournal(policy, journal) {
           source.versions?.backend !== journal.version || source.versions.owner !== source.versions.guardian) ||
       !digest(journal.endpointSha256) || !isSshHostFingerprint(journal.sshFingerprint) || source.nodeId !== policy.nodeId ||
       !uuid(source.ownerId) || !Number.isSafeInteger(source.epoch) || source.epoch <= 0 ||
-      !component(source.target) || !Array.isArray(source.apps) || !source.apps.length || !Array.isArray(source.stacks) || !source.stacks.length ||
+      !component(source.target) || !Array.isArray(source.apps) || !Array.isArray(source.stacks) ||
+      (!source.apps.length ? source.stacks.length || backendCommit !== ownerCommit : !source.stacks.length) ||
       !['delivered', 'unconfirmed', 'prepared', 'accepted', 'aborted', 'rolled-back'].includes(phase) ||
       (phase === 'unconfirmed' ? !['prepare', 'apply', 'recover'].includes(pending) : pending !== undefined))
     throw Error('Controller journal does not match the selected host transition');
@@ -65,6 +66,7 @@ function verifyJournal(policy, journal) {
     if (receipt !== undefined) throw Error('Unexpected transition result');
   } else if (receipt?.hostReview !== policy.hostReview || ![receipt.review, receipt.nativeReview, receipt.residentReview].every(digest) ||
       receipt.applications !== source.apps.length || !Number.isSafeInteger(receipt.containers) || receipt.containers < 0 ||
+      (!source.apps.length && receipt.containers !== 0) ||
       !Array.isArray(receipt.stacks) || !isDeepStrictEqual([...receipt.stacks].sort(), source.stacks) ||
       (pending === 'recover' ? !['prepared', 'accepted'].includes(receipt.phase)
         : receipt.phase !== (pending === 'apply' ? 'prepared' : phase)))

@@ -1,9 +1,70 @@
 import { expect, it, vi } from 'vitest';
-import { readPairPreviews, renewalWorker, systemPreview } from '../../src/commands/systemd-preview.js';
-import { checkedPairPreview, pairPreviewSource, requirePreviewBoot } from '../../src/shared/system-preview.js';
+import { readEmptyPairPreviews, readPairPreviews, renewalWorker, systemPreview } from '../../src/commands/systemd-preview.js';
+import { checkedPairPreview, emptySystemIntent, pairPreviewSource, requirePreviewBoot } from '../../src/shared/system-preview.js';
 import { previewFixture } from './systemd-preview.fixture.js';
 
 const runner = vi.hoisted(() => vi.fn());
+
+function vacantPreview() {
+  const { request: named, installed } = previewFixture();
+  const { project: _p, stack: _s, ...input } = named;
+  const { baseline, target } = input;
+  const build = { commit: 'e'.repeat(40), dirty: false };
+  const execution = {
+    mode: 'resident', phase: 'active', handoffSupported: true, recovery: { status: 'ready' }, connection: { status: 'connected' },
+    ownerBuild: build, owner: { pid: 49, id: '10000000-0000-4000-8000-000000000000' }, epoch: 2, observedAgeMs: 500,
+    supervision: { type: 'independent', guardianPid: 50, guardianBuild: build,
+      ownerUnit: 'omnitron-owner.service', backendUnit: 'omnitron-daemon.service' },
+    blockers: { terminalSessions: 0, fileTransfers: 0, pipelineRuns: 0, releaseBuilds: 0, backupOperations: 0 },
+  };
+  const status = { target: 'local', nodeId: 'local', via: 'unix', pid: 51, build, execution,
+    appsTotal: 0, appsOnline: 0, apps: [], errors: [] };
+  const source = { checked: true, current: baseline, candidate: baseline, schemaScope: 'node',
+    coldStackAdmissionProtocol: 1, runtimeRestartProtocol: 1, directPairRestartProtocol: 1,
+    infrastructure: { protocol: 1, coverage: 'reviewed-declarations', digest: emptySystemIntent,
+      intentDigest: emptySystemIntent, containers: [] } };
+  const candidate = { ...source, candidate: target, returnCheck: { ...source, revision: installed.selection.revision } };
+  const registry = { online: true, projects: [] };
+  const replies: unknown[] = [installed, status, registry, [], source, status, registry, [], candidate, status, installed];
+  return { request: { ...input, empty: true }, replies, source, candidate, status };
+}
+
+it('observes both artifacts and the return as the service account without issuing a stop', async () => {
+  const { request, replies } = vacantPreview();
+  runner.mockReset().mockImplementation(async () => ({ stdout: JSON.stringify({ ok: true, data: replies.shift() }) }));
+  const result = await systemPreview(request);
+  expect(result.reports.map(report => report.backupWindow.target)).toEqual([request.baseline, request.target]);
+  expect(result.reports[0]).toMatchObject({ kind: 'empty-system', projects: [], stacks: [], backupOperations: [], assignments: [] });
+  expect(runner.mock.calls.map(([, args]) => args.slice(args.indexOf('--json') + 1))).toEqual([
+    ['backend', 'installation'], ['status'], ['project', 'list'], ['stack', 'list'],
+    ['backend', 'select', request.baseline, '--check'], ['status'], ['project', 'list'], ['stack', 'list'],
+    ['backend', 'select', request.target, '--check', '--check-return', request.baseline], ['status'], ['backend', 'installation'],
+  ]);
+  expect(runner.mock.calls.reduce((sum, [, , options]) => sum + options.timeout, 0)).toBeLessThan(390_000);
+});
+
+it('refuses partial, mixed, stale or busy observations on the empty path', async () => {
+  const { request, replies, status, source, candidate } = vacantPreview();
+  const { execution } = status;
+  const invalid: [number, unknown][] = [
+    [1, { ...status, apps: [{}] }], [2, { online: false, projects: [] }], [2, { online: true }], [3, undefined],
+    [4, { ...source, infrastructure: { ...source.infrastructure, coverage: 'certified-declarations' } }],
+    [5, { ...status, execution: { ...execution, epoch: 3 } }], [6, { online: true, projects: [{ enabledStacks: [] }] }],
+    [7, [{ project: 'assigned', stacks: [] }]],
+    ...[{ controlPlaneDatabase: null }, { containers: [{}] }, { intentDigest: '1'.repeat(64) }]
+      .map(fields => [8, { ...candidate, infrastructure: { ...candidate.infrastructure, ...fields } }] as [number, unknown]),
+    [8, { ...candidate, returnCheck: { ...candidate.returnCheck, revision: 1 } }],
+    [8, { ...candidate, directPairRestartProtocol: undefined }], [8, { ...candidate, schemaScope: 'enrolled-node' }],
+    [9, { ...status, execution: { ...execution, blockers: { ...execution.blockers, backupOperations: 1 } } }],
+    [9, { ...status, execution: { ...execution, blockers: {} } }], [10, null],
+  ];
+  for (const [index, invalidReply] of invalid) {
+    const obs = [...replies];
+    obs[index] = invalidReply;
+    await expect(readEmptyPairPreviews(request, async () => obs.shift())).rejects.toThrow();
+  }
+  await expect(systemPreview({ ...request, stack: 'named' })).rejects.toThrow();
+});
 vi.mock('node:child_process', async original => ({
   ...await original<typeof import('node:child_process')>(),
   execFile: Object.assign(() => { throw Error('Use promisified systemd-run'); },

@@ -421,7 +421,11 @@ The **Tasks** tab loads the team's task bodies when opened, and `tab=tasks` in t
 
 **Installation verified** records the three running processes, the empty application inventory and enabled startup on reboot at the time of verification. **Diagnostics** shows current health and connectivity. The management connection can take another retry interval to appear after startup.
 
-**Nodes → Managed backend updates** prepares a rollout from selected catalog builds or an exact commit. Review the node checks, owner and rollback artifacts before applying the plan. **Stage from controller catalog** explicitly transfers missing runtimes; leaving it unchecked inspects already staged artifacts.
+**Nodes → Update Omnitron** lets an administrator select one registered remote node and review a prepared platform release. Check the host, target version, stacks and rollback build before confirming. The controller and Xec update the owner, guardian and backend together. Services may be briefly unavailable. A node with no application stacks is a valid target. No release prepared means the controller has no plan for that node.
+
+Open the same review to follow progress. The tab remembers the submitted request ID across reloads. If a response is lost, **Check status** reads the result without submitting another update. Only a verified result or a confirmed rollback clears the pending marker. Closing the dialog stops polling and leaves the controller operation running.
+
+**Nodes → Managed backend updates** prepares a backend-only rollout from selected catalog builds or an exact commit. The owner and guardian stay on their current versions. Review the node checks, owner and rollback artifacts before applying the plan. **Stage from controller catalog** explicitly transfers missing runtimes. Leaving it unchecked inspects already staged artifacts.
 
 A receipt link with `?rollout=…` opens the same operation after reload. If acknowledgement is lost, use **Reconcile node status** to inspect its outcome. Browser permissions do not replace the backend's authorization or lifecycle checks.
 

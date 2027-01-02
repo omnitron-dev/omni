@@ -10,6 +10,7 @@ export type InitialProgress = (step: Exclude<Phase, 'blocked' | 'ready'>, artifa
 export type TransferProgress = (step: NonNullable<InitialNodeInstall['transferStep']>) => void;
 type Install = (report: InitialProgress, transfer: TransferProgress) => Promise<Required<InitialNodeInstall>['roles']>;
 type Active = Pick<InitialNodeInstall, 'id' | 'transferStep'>;
+type Extension = { binding: string; phase: 'transferring' | 'issued' | 'installed' };
 const key = (nodeId: string) => 'initial-node/1/' + nodeId;
 const terminal = (value: InitialNodeInstall) => value.phase === 'ready' || value.phase === 'blocked';
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
@@ -30,11 +31,39 @@ function match(record: Receipt, target: StageFenceRecipient) {
 /** Commit intent before dispatch. A new controller may report an interruption but cannot repeat it. */
 export class InitialNodeJournal {
   private readonly active = new Map<string, Active>();
+  private readonly extending = new Set<string>();
 
   constructor(private readonly store: Store, private readonly controller: () => void,
     private readonly onError: (error: unknown) => void) {}
 
-  get activeCount() { return this.active.size; }
+  get activeCount() { return this.active.size + this.extending.size; }
+
+  /** Keep the immutable first installation separate from a passive extension.
+   * Both the upload and the native install have their own durable dispatch boundary. */
+  async extend<T>(site: StageFenceRecipient, source: InitialNodeInstall, id: string, binding: string,
+    work: (read: () => Extension['phase'] | null, advance: (phase: Extension['phase']) => void) => Promise<T>) {
+    const record = 'initial-receiver/1/' + id;
+    const current = (entry: Extension | null) => {
+      this.controller();
+      if (!uuid.test(id) || !digest.test(binding) || source.id === id || source.phase !== 'ready' ||
+          !isDeepStrictEqual(this.status(site), source) || (entry !== null && (entry.binding !== binding ||
+          !['transferring', 'issued', 'installed'].includes(entry.phase))))
+        throw Error('Initial installation or receiver binding changed');
+      return entry?.phase ?? null;
+    };
+    const read = () => current(this.store.kvGetSync<Extension>(record, { strict: true }));
+    const advance = (phase: Extension['phase']) => {
+      const previous = { transferring: null, issued: 'transferring', installed: 'issued' }[phase];
+      this.store.kvUpdateSync<Extension>(record, entry => {
+        if (current(entry) !== previous) throw Error('The receiver dispatch was already issued or is incomplete');
+        return { binding, phase };
+      });
+    };
+    if (this.extending.has(site.nodeId)) throw Error('Another receiver inspection or installation is in progress');
+    this.extending.add(site.nodeId);
+    try { return await work(read, advance); }
+    finally { this.extending.delete(site.nodeId); }
+  }
 
   status(target: StageFenceRecipient): InitialNodeInstall | null {
     const saved = this.store.kvGetSync<Receipt>(key(target.nodeId), { strict: true });

@@ -4,6 +4,10 @@ Use the controller as the sole authority for changes on a registered node.
 An immutable source, an approved transition and a running process are three
 different facts. Preserve all three records across controller restarts.
 
+For a Linux node installed through Console, prepare a [complete update in Xec](../../.xec/host-update/README.md#offer-a-complete-update-in-console)
+and choose **Nodes → Update Omnitron** in Console. A backend-only rollout
+leaves the owner and guardian unchanged and cannot satisfy this operation.
+
 | Change | Entry point | Durable evidence | Success condition |
 | --- | --- | --- | --- |
 | Qualified Linux system | `xec update deploy POLICY` | Direct A to C rehearsal, registered receiver and controller journal | All three roles and all running projects pass two observations |

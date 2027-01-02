@@ -11,6 +11,7 @@ import { assertManagedRuntime } from '../daemon/managed-runtime.js';
 import { assertCertifiedBackendRecord } from '../daemon/backend-recovery-journal.js';
 import { systemPairCommit } from '../daemon/system-pair-update-observation.js';
 import type { RuntimeRestartConfiguration, RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
+import { directPairConfiguration, emptySystemPair } from '../shared/dto/runtime-update.js';
 import { inspectRuntimeArtifact } from '../shared/runtime-artifact.js';
 import { runtimeRetention, type RuntimeRetention } from '../shared/runtime-retention.js';
 import { noMounts } from './duplicate-runtime-tree.js';
@@ -58,7 +59,8 @@ function accepted(r: RuntimeUpdateReceipt, home: string, scope: RuntimeRetention
       (scope === 'system' ? !pair.direct || before.backend !== before.owner : pair.direct || before.backend !== target.artifact) ||
       plan.instance !== home || before.scope !== scope || before.guardian !== before.owner || !before.processInventory ||
       before.ownerId === a.ownerId || a.owner !== target.artifact || a.backend !== a.owner || a.guardian !== a.owner ||
-      !same(a.console, { artifact: null, commit: null }) || a.watches.length || !a.stacks.length ||
+      !same(a.console, { artifact: null, commit: null }) || a.watches.length ||
+      (a.stacks.length ? pair.emptySystem !== undefined : !emptySystemPair(plan) || !directPairConfiguration(plan)) ||
       plan.stacks.length !== a.stacks.length || a.stacks.some((stack, i) => {
         const start = plan.stacks[i]!;
         return start.project !== stack.project || start.stack !== stack.stack || !same(start.selection, stack.selection) ||

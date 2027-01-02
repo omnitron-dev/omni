@@ -5,6 +5,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
 import { OMNITRON_HOME } from '../config/defaults.js';
 import { readSavedDaemonConfig } from '../config/saved.js';
+import type { IEcosystemConfig } from '../config/types.js';
+import { initialHostWithoutDocker } from './initial-docker.js';
 import { OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from '../commands/service-units.js';
 import { localStackInventory } from '../project/local-stack-inventory.js';
 import { observePairCompilers } from './system-pair-compiler.js';
@@ -113,11 +115,15 @@ export async function observeSystemPair(home: string, status: RuntimeUpdateStatu
 }
 
 export async function systemPairInventory(status: RuntimeUpdateStatusObservation, call: RuntimeUpdateCall,
-  reviewed?: Parameters<typeof localStackInventory>[3]) {
+  reviewed?: Parameters<typeof localStackInventory>[3], emptySystem = false) {
   const projects = await call<RuntimeUpdateProjectObservation>(['project', 'list']);
-  if (projects?.online !== true || !projects.projects?.length) throw Error('An online local registry is required');
+  if (projects?.online !== true || !Array.isArray(projects.projects) ||
+      (emptySystem ? reviewed !== undefined || projects.projects.length !== 0 : !projects.projects.length))
+    throw Error('An online local registry matching the reviewed system scope is required');
   const groups = await call<RuntimeUpdateStackObservation[]>(['stack', 'list']);
   const inventory = localStackInventory(projects, groups, status, reviewed);
+  if (emptySystem && (groups.length || status.apps.length || inventory.targets.length || inventory.excluded.length))
+    throw Error('The dedicated system acquired a project, stack or application');
   // The shared inventory projects both missing and inconsistent release evidence
   // to null. Never reinterpret a modified or partly observed release as a project.
   const owners = new Map(status.apps.map(app => [app.name, app]));
@@ -277,10 +283,13 @@ export function reviewSystemPairStack(stack: RuntimeUpdateStack, review: StackSt
   return { ...stack, savedSelection: release, startReview: review.digest };
 }
 
-export async function assertNoSystemPairConsole(home: string) {
+export async function assertNoSystemPairConsole(home: string, dedicated?: IEcosystemConfig) {
+  const saved = readSavedDaemonConfig(path.join(home, 'config.json'));
+  if (dedicated && saved?.role === 'slave' && saved.initialized === true && saved.executionHost?.enabled === true &&
+      !saved.webapp && !saved.cluster?.enabled && initialHostWithoutDocker(home, dedicated)) return;
   const { getContainerState } = await import('../infrastructure/container-runtime.js');
   const { consoleContainerName } = await import('../webapp/console-container.js');
-  if (readSavedDaemonConfig(path.join(home, 'config.json'))?.webapp ||
+  if (saved?.webapp ||
       await getContainerState(consoleContainerName(home), { orThrow: true, fullId: true }))
     throw Error('The system pair update requires an instance without a managed Console');
 }

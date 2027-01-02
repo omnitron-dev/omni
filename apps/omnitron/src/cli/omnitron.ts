@@ -587,8 +587,9 @@ service.command('system-preview').allowExcessArguments(false)
   .requiredOption('--state <path>', 'Physical instance directory')
   .requiredOption('--baseline <digest>', 'Original runtime')
   .requiredOption('--target <digest>', 'Staged runtime')
-  .requiredOption('--project <name>', 'Registered project')
-  .requiredOption('--stack <name>', 'Registered stack')
+  .option('--project <name>', 'Registered project (requires --stack)')
+  .option('--stack <name>', 'Registered stack (requires --project)')
+  .option('--empty', 'Verify a dedicated system with no projects or stacks')
   .structuredAction(async options => {
     const { systemPreview } = await import('../commands/systemd-preview.js');
     const { emitJson, emitInfo } = await import('../commands/output.js');
@@ -1557,6 +1558,20 @@ rollout.command('receiver-completion <operation> <inboxId>').allowExcessArgument
     await fleetReceiverCompletion({ operation, inboxId, ...options });
   });
 
+rollout.command('initial-receiver <operation> <nodeId>').allowExcessArguments(false)
+  .description('Review, install or inspect a passive receiver for an initial Console installation')
+  .requiredOption('--request-id <uuid>', 'Original platform update request')
+  .requiredOption('--previous-commit <sha>', 'First installed revision')
+  .requiredOption('--previous-artifact <digest>', 'First installed Linux runtime')
+  .requiredOption('--target-commit <sha>', 'Approved new revision')
+  .requiredOption('--receiver-artifact <digest>', 'Approved new Linux runtime')
+  .requiredOption('--endpoint <digest>', 'Registered administrative endpoint digest')
+  .requiredOption('--fingerprint <sha256>', 'Approved SSH host key fingerprint')
+  .structuredAction(async (operation: string, nodeId: string, options) => {
+    const { fleetInitialReceiver } = await import('../commands/fleet-receiver.js');
+    await fleetInitialReceiver({ operation, nodeId, ...options });
+  });
+
 rollout.command('receiver <operation> <inboxId>').allowExcessArguments(false)
   .description('Review, install or inspect the administrative receiver without selecting a runtime')
   .requiredOption('--manifest <sha256>', 'Digest returned by the local receiver import')
@@ -1630,8 +1645,9 @@ rollout.command('system-preview <inboxId>').allowExcessArguments(false)
   .description('Observe a direct system transition without stopping any workloads')
   .requiredOption('--manifest <digest>', 'The installed operator delivery manifest')
   .requiredOption('--review <digest>', 'Original recipient review')
-  .requiredOption('--project <name>', 'Registered project')
-  .requiredOption('--stack <name>', 'Registered stack')
+  .option('--project <name>', 'Registered project (requires --stack)')
+  .option('--stack <name>', 'Registered stack (requires --project)')
+  .option('--empty', 'Verify a dedicated system with no projects or stacks')
   .structuredAction(async (inboxId: string, options) => {
     const { fleetSystemPreview } = await import('../commands/fleet-delivery.js');
     await fleetSystemPreview(inboxId, options);

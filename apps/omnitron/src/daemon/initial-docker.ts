@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { IEcosystemConfig } from '../config/types.js';
@@ -65,7 +66,72 @@ export async function checkInitialDockerContext(host: string, home: string) {
   finally { await engine.dispose(); }
 }
 
-/** Only an untouched, published system pair can opt out of Docker discovery.
+const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const hash = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
+export const initialPairAnchor = (home: string) => path.join(home, 'runtime/initial-supervision.original');
+const stamp = (s: fs.BigIntStats) => [s.dev, s.ino, s.birthtimeNs].map(String);
+
+export function supervisionIdentity(file: string, uid: number) {
+  const s = stat(file);
+  if (!s?.isFile() || s.uid !== BigInt(uid) || s.nlink !== 1n || s.mode & 0o077n) throw refusal();
+  return stamp(s);
+}
+
+export interface InitialPairSource {
+  intent: string;
+  original: string;
+  first: boolean;
+  source: string[];
+}
+
+// Keep the first inode as the permanent trust anchor. Each later system
+// publication must also bind the current inode and exact content. Rebuilding
+// a matching JSON object outside the resident transaction is insufficient.
+export function initialPairSource(home: string, uid: number): InitialPairSource | undefined {
+  const dir = path.join(home, 'runtime');
+  const intent = path.join(dir, 'initial-supervision.json');
+  if (!stat(intent) || !firstSlave(home, uid)) return undefined;
+  const read = (file: string, limit = 1024 * 1024) => readOwnedServiceBytes(file, uid, limit, true);
+  const record = read(intent, 4096);
+  const initial = JSON.parse(record.toString());
+  const execution = stat(path.join(home, 'execution'));
+  if (initial?.protocol !== 1 || !hash(initial.review) || !execution?.isDirectory() ||
+      execution.uid !== BigInt(uid) || execution.mode & 0o077n || !isDeepStrictEqual(initial.execution, stamp(execution)))
+    throw refusal();
+  const active = path.join(dir, 'supervision.json');
+  const source = supervisionIdentity(active, uid);
+  const first = isDeepStrictEqual(source, initial.file);
+  const anchor = initialPairAnchor(home);
+  const current = read(active);
+  if (first) {
+    if (stat(anchor)) throw refusal();
+    return { intent: digest(record), original: digest(current), first, source };
+  }
+  if (!isDeepStrictEqual(supervisionIdentity(anchor, uid), initial.file)) throw refusal();
+  const original = read(anchor);
+  const receipt = JSON.parse(read(path.join(dir, 'resident-pair.json')).toString());
+  const binding = { intent: digest(record), original: digest(original), first, source };
+  if (receipt?.protocol !== 1 || !hash(receipt.review) || !['applied', 'restored'].includes(receipt.phase) ||
+      receipt.record !== digest(current) || !isDeepStrictEqual(receipt.published, source) ||
+      receipt.origin?.intent !== binding.intent || receipt.origin?.original !== binding.original) throw refusal();
+  const prior = JSON.parse(original.toString()), selected = receipt.selection?.current;
+  const retained = read(path.join(dir, 'resident-pair-' + receipt.review + '.original'));
+  // The selector may have advanced before the resident replacement. The
+  // exact retained supervisor identifies the returning pair in both flows.
+  const previous = JSON.parse(retained.toString())?.owner?.artifact;
+  const image = (artifact: string) => Buffer.from(JSON.stringify({ ...prior,
+    owner: { ...prior.owner, artifact }, backend: { ...prior.backend, artifact },
+    cwd: path.join(dir, 'releases', artifact, 'packages/0') }));
+  if (!hash(selected) || prior?.scope !== 'system' || prior.instanceHome !== home ||
+      prior.directory !== path.join(home, 'execution') || !hash(previous) ||
+      !(receipt.origin.first === true ? retained.equals(original) && previous === prior.owner?.artifact
+        : receipt.origin.first === false && retained.equals(image(previous))) ||
+      (receipt.phase === 'applied' ? selected === previous || !current.equals(image(selected)) : !current.equals(retained)) ||
+      !isDeepStrictEqual(supervisionIdentity(active, uid), source)) throw refusal();
+  return binding;
+}
+
+/** Only the initial system pair or a confirmed successor can opt out of Docker discovery.
  * config.json itself is rewritten on first boot to persist instance auth. */
 export function initialHostWithoutDocker(home: string,
   config: Pick<IEcosystemConfig, 'apps' | 'stacks' | 'project' | 'infrastructure' | 'gateway'> | null) {
@@ -78,11 +144,16 @@ export function initialHostWithoutDocker(home: string,
   const record = JSON.parse(readOwnedServiceBytes(path.join(home, 'runtime/initial-supervision.json'), uid, 4096, true).toString());
   const active = stat(path.join(home, 'runtime/supervision.json'));
   const directory = stat(path.join(home, 'execution'));
-  const stamp = (s: fs.BigIntStats) => [s.dev, s.ino, s.birthtimeNs].map(String);
   if (!active?.isFile() || active.uid !== BigInt(uid) || active.nlink !== 1n || active.mode & 0o077n ||
       !directory?.isDirectory() || directory.uid !== BigInt(uid) || directory.mode & 0o077n ||
       record?.protocol !== 1 || typeof record.review !== 'string' || !/^[0-9a-f]{64}$/.test(record.review) ||
-      !isDeepStrictEqual(record.file, stamp(active)) || !isDeepStrictEqual(record.execution, stamp(directory))) return false;
+      !isDeepStrictEqual(record.execution, stamp(directory))) return false;
+  if (!isDeepStrictEqual(record.file, stamp(active))) {
+    try {
+      const pair = initialPairSource(home, uid);
+      if (!pair || pair.first || !isDeepStrictEqual(pair.source, stamp(active))) return false;
+    } catch { return false; }
+  }
   const dirs = env['PATH'].split(':');
   if (!dirs.every(dir => path.isAbsolute(dir)) ||
       (env['XDG_RUNTIME_DIR'] && env['XDG_RUNTIME_DIR'] !== runtime(uid))) return false;

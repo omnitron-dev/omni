@@ -573,6 +573,50 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
+  async extendInitialReceiver(data: import('../shared/dto/initial-node.js').InitialReceiverRequest) {
+    const { extendInitialReceiver, initialReceiverRequest } = await import('./initial-receiver.js');
+    const q = initialReceiverRequest.parse(data);
+    const { confirm, resolve } = await this.systemDeliveryAuthority('system-receiver');
+    const queue = await this.platformUpdates();
+    return extendInitialReceiver(q, this.kernel().initial, {
+      confirm, resolve,
+      authorizeReceiver: (site, plan) => queue.authorizeReceiver(site, plan),
+      audit: async phase => {
+        await this.audit!.record({ action: 'node.initial-receiver.' + q.operation, resourceType: 'system-receiver',
+          resourceId: q.requestId, outcome: phase === 'unconfirmed' ? 'failed' : 'ok',
+          details: { phase, nodeId: q.nodeId, previousArtifact: q.previousArtifact, receiverArtifact: q.receiverArtifact,
+            previousCommit: q.previousCommit, targetCommit: q.targetCommit } }, true);
+      },
+    }, this.deployer());
+  }
+
+  private async platformUpdates() {
+    const { OMNITRON_HOME } = await import('../config/defaults.js');
+    const { platformJournal } = await import('./platform-update.js');
+    const { readPrivateRecord: read, writePrivateRecord: write } = await import('../daemon/execution-journal.js');
+    return platformJournal(OMNITRON_HOME, { read, write });
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async getPlatformUpdate(data: { nodeId: string }) {
+    const target = await this.getSystemDeliveryRecipient(data);
+    return (await this.platformUpdates()).get(target);
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async startPlatformUpdate(data: { nodeId: string; id: string; review: string }) {
+    const authority = await this.systemDeliveryAuthority('system-transition');
+    const target = await authority.confirm(data.nodeId);
+    return (await this.platformUpdates()).start(target, data, async () => {
+      await this.audit!.record({ action: 'node.platform.request', resourceType: 'system-transition',
+        resourceId: target.nodeId, details: { id: data.id, review: data.review } }, true);
+      const current = await authority.confirm(target.nodeId);
+      if (current.endpointSha256 !== target.endpointSha256 || current.sshFingerprint !== target.sshFingerprint)
+        throw Error('Platform update registration changed');
+    });
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
   async installInitialNode(data: { nodeId: string; id: string }) {
     if (!data || typeof data.id !== 'string' || typeof data.nodeId !== 'string' ||
         !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(data.id) ||
@@ -657,6 +701,7 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
           action: 'node.' + resourceType + '.' + q.operation, resourceType, resourceId: 'commandId' in q ? q.commandId : q.inboxId,
           outcome: failed ? 'failed' : 'ok',
           details: 'commandId' in q ? { phase, ...('review' in q && { review: q.review }) } : { manifest: q.manifest, review: q.review, phase,
+            ...('empty' in q && { empty: q.empty }),
             ...(resourceType === 'system-receiver' && q.operation === 'inspect' && phase === 'unconfirmed' && observation && { observation }),
             ...('recipientReview' in q && { recipientReview: q.recipientReview, revision: q.revision }) },
         }, true);

@@ -1,5 +1,35 @@
 # Check a three-role Linux release
 
+## Offer a complete update in Console
+
+For the first replacement of a dedicated Linux x64 node, retain the original
+installation receipt. Run `update qualify` with its NATIVE.json, publish the
+resulting runtime to the controller with `publish-initial-runtime --source`,
+and verify an independent system operator with `host-operator --direct-builds`
+for those same two archives. Keep both initial installation catalog entries.
+
+```sh
+pnpm exec xec update console "$NODE_ID" --release "$VERSION" \
+  --baseline "$ORIGINAL/NATIVE.json" --runtime "$CANDIDATE/runtime" \
+  --operator-directory "$OPERATOR" --operator-review "$OPERATOR_SHA256" \
+  --managed-registry
+```
+
+Xec reads the registered machine and service fingerprints through Fleet,
+writes a private policy under `.release-artifacts/console-plans` and waits
+for an administrator to select the node under **Nodes → Update Omnitron**.
+Keep Xec running. Review the source, destination, scope and interruption
+before starting. A plan expires after 15 minutes. A repeated start reads the
+same request. Changes to the registered endpoint or reviewed inventory block
+dispatch. For an existing reviewed system policy use
+`pnpm exec xec update deploy "$POLICY" --console`.
+
+The first update verifies both receiver trees before staging the new runtime.
+Acceptance requires the new owner, guardian and backend, the reviewed units
+and two healthy observations. An unconfirmed result requires inspection of
+the original request and deployment evidence. Keep the policy and journals.
+Never issue a second request to recover a lost acknowledgement.
+
 Run `pnpm exec xec host-update` before scheduling a maintenance window. It
 compares the registered receiver with a published release, a successful Linux
 handoff rehearsal and the retained rollback build. It supports systemd user
@@ -78,6 +108,33 @@ archive available for a later retry. Publication never contacts a target,
 starts a service, activates a release or installs applications.
 
 Run `node --test .xec/host-update/publish-initial-runtime.test.js` offline.
+
+### Upgrade an empty dedicated system
+
+Use a direct platform deployment with explicit empty `stacks` and `projects`
+arrays and omit `releaseTrees`. Fleet checks both retained runtime previews
+against the same live owner, epoch, native selection and stage. The installed
+operator checks the project and stack registries, serving applications,
+pending operations and native infrastructure, including the return to the
+original runtime. Missing observations or a nonempty inventory stop the update.
+The ordinary stack workflow still requires its own start and stop reviews.
+
+If the first installation's administrative runtime cannot parse such a plan,
+set `initialReceiver: true` and pin `receiverArtifact` to the candidate runtime.
+The original and candidate builds must both have matching, verified Linux
+distributions in the controller's initial catalog. The first installation must
+have a confirmed receipt on the same registration. Use separate inboxes for
+the original recipient review and delivery through the new receiver.
+
+Console approval binds both runtime digests and revisions to one request.
+During preparation, Xec uses `fleet rollout initial-receiver` to review the
+original administrative tree and install a new passive copy under the node
+lease. Both copies stay unselected. The original verifier and login runtime
+remain available. An interrupted installation can only be inspected under
+the original request ID and matching inputs. It never authorizes a second
+upload or installation. The existing Fleet receiver workflow with
+`receiverInstall` has a separate qualification and cannot be combined with
+this option.
 For the atomic publication checks set `XEC_LINUX_FS_ARCHIVE` to the pinned
 package, or `XEC_LINUX_FS_VERIFIER` to a previously verified x64 helper.
 Only the original package is accepted by the publishing command.

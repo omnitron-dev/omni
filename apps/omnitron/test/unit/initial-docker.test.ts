@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { DockerHealthIndicator } from '../../src/monitoring/docker-health.indicator.js';
 import { checkInitialDockerContext, initialDockerHost, initialHostWithoutDocker } from '../../src/daemon/initial-docker.js';
 
@@ -48,6 +49,41 @@ afterEach(() => {
 });
 
 describe('first system slave without Docker', () => {
+  it('only accepts the attested successor while the initial socket, inventory and host checks still hold', () => {
+    const bytes = (value: unknown) => Buffer.from(JSON.stringify(value));
+    const hash = (value: unknown) => createHash('sha256').update(bytes(value)).digest('hex');
+    const dir = home + '/runtime/';
+    const initial = { protocol: 1, review: 'a'.repeat(64), file: ['3', '2', '4'], execution: ['3', '2', '4'] };
+    const pair = (artifact: string) => ({ scope: 'system', instanceHome: home, directory: home + '/execution',
+      owner: { artifact }, backend: { artifact }, cwd: dir + 'releases/' + artifact + '/packages/0' });
+    const from = pair('b'.repeat(64)), to = pair('c'.repeat(64));
+    const receipt = { protocol: 1, review: 'd'.repeat(64), record: hash(to), phase: 'applied',
+      published: ['3', '8', '4'], selection: { current: to.owner.artifact },
+      origin: { first: true, intent: hash(initial), original: hash(from), source: initial.file } };
+    files.set(dir + 'initial-supervision.json', metadata(995, 0o600, 'file'));
+    files.set(dir + 'initial-supervision.original', metadata(995, 0o600, 'file'));
+    const active = files.get(dir + 'supervision.json')!;
+    active.ino = 8n;
+    read.mockImplementation((name: string) => {
+      if (name === dir + 'resident-pair.json') return bytes(receipt);
+      if (name === dir + 'supervision.json') return bytes(to);
+      if (name.endsWith('.original')) return bytes(from);
+      return bytes(initial);
+    });
+    expect(empty()).toBe(true);
+    files.set('/usr/bin/dockerd', metadata(0, 0o755, 'file'));
+    expect(empty()).toBe(false);
+    files.delete('/usr/bin/dockerd');
+    receipt.phase = 'publishing';
+    expect(empty()).toBe(false);
+    receipt.phase = 'applied';
+    active.ino++;
+    expect(empty()).toBe(false);
+    active.ino--;
+    receipt.selection.current = from.owner.artifact;
+    expect(empty()).toBe(false);
+  });
+
   it('requires a connected resident inventory and explicitly reports no Docker requirement', async () => {
     let connected = false;
     const health = new DockerHealthIndicator(() => null, noEngine, context, () => connected ? empty() : undefined);

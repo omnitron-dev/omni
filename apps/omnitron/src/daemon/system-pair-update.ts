@@ -2,6 +2,7 @@ import { observeApplicationChildren } from './system-pair-children.js';
 import { fleetTransitionTiming } from '../shared/fleet-transition-timing.js';
 import { observationFailure, type PairObservationStage } from '../shared/system-pair-observation.js';
 import { pairCompilers } from '../shared/system-pair-compilers.js';
+import { emptySystemPair } from '../shared/dto/runtime-update.js';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { compareProcessLifetimes, readProcessLifetime } from '@omnitron-dev/common/process-identity';
@@ -101,13 +102,16 @@ function actionsFor(options: SystemPairUpdateOptions, scope: 'system' | 'user' =
   let admitted: RuntimeUpdatePlan | undefined;
   const projects = options.projects && structuredClone(options.projects);
   const stops = new Map(options.stackReviews.map(review => [review.stack, { ...review }]));
-  if (!stops.size || stops.size !== options.stackReviews.length || options.stackReviews.some(review =>
+  const emptySystem = stops.size === 0;
+  if ((emptySystem && (retained || projects !== undefined || options.classicParents?.length)) ||
+      stops.size !== options.stackReviews.length || options.stackReviews.some(review =>
     !sha.test(review.definitionSha256) || !sha.test(review.digest) || !Number.isSafeInteger(review.revision) || review.revision < 0))
     throw Error('Each affected stack requires a separate immutable stop review');
   const projectFor = (stack: RuntimeUpdateStack) => projects?.find(item => item.stack === stack.project + '/' + stack.stack);
   const observeStacks = async (status: RuntimeUpdateStatusObservation, invoke: RuntimeUpdateCall) => {
-    const inventory = await systemPairInventory(status, invoke, user ? stops : undefined);
-    if (inventory.targets.length !== stops.size) throw Error('Different number of system pair stack reviews and local targets');
+    const inventory = await systemPairInventory(status, invoke, user ? stops : undefined, emptySystem);
+    if (inventory.targets.length !== stops.size || (emptySystem && inventory.excluded.length))
+      throw Error('Different number of system pair stack reviews and local targets');
     return { targets: bindSystemPairProjects(inventory.targets, projects), excluded: inventory.excluded };
   };
   const bind = (plan: RuntimeUpdatePlan) => {
@@ -119,8 +123,9 @@ function actionsFor(options: SystemPairUpdateOptions, scope: 'system' | 'user' =
         (plan.before.backend === target) !== retained || (plan.configuration !== undefined) !== retained ||
         (plan.before.owner === plan.before.backend) !== (binding.direct === true) ||
         plan.consolePublication || plan.consoleReservation || plan.before.console || plan.before.consoleCommit ||
-        plan.watches.length || plan.backupOperations.length || plan.stackAdmissionProtocol !== 1 ||
-        !isDeepStrictEqual(binding.projects, projects) || !plan.stacks.length ||
+        plan.watches.length || plan.backupOperations.length ||
+        (emptySystem ? !emptySystemPair(plan) : plan.stackAdmissionProtocol !== 1 || binding.emptySystem !== undefined) ||
+        !isDeepStrictEqual(binding.projects, projects) || plan.stacks.length !== stops.size ||
         plan.stacks.some(stack => stack.preservationRenewal || stack.selection.kind !== (projectFor(stack) ? 'working-tree' : 'release')))
       throw Error('The receipt does not authorize this system pair operation');
   };
@@ -149,6 +154,8 @@ function actionsFor(options: SystemPairUpdateOptions, scope: 'system' | 'user' =
     stage?.('children');
     const children = observeApplicationChildren(status.apps, options.classicParents ?? []);
     if (children.length) current.applicationChildren = children;
+    if (emptySystem && (current.retiredPids.length !== 2 || pairCompilers(current).length || current.applicationChildren !== undefined))
+      throw new RuntimeObservationConflict('Unexpected workers on a dedicated system');
     stage?.('attestation');
     await native.attest(current);
     return { current, status };
@@ -258,7 +265,9 @@ function actionsFor(options: SystemPairUpdateOptions, scope: 'system' | 'user' =
     if ((plan.before.applicationChildren?.length ?? 0) !== (current.applicationChildren?.length ?? 0))
       throw new RuntimeObservationPending('applications', 'Waiting for reviewed application children');
     stage('console');
-    await assertNoSystemPairConsole(home);
+    // The dedicated path also verifies the actual private watchConfig
+    // before it can use a proven absence of the container runtime.
+    if (!emptySystem) await assertNoSystemPairConsole(home);
     stage('infrastructure');
     const observed = await cold(current.backend, current.backend, invoke, direction === 'target' && plan.systemPair?.direct === true);
     if (!isDeepStrictEqual(observed, plan.infrastructure)) {
@@ -288,11 +297,11 @@ function actionsFor(options: SystemPairUpdateOptions, scope: 'system' | 'user' =
 
   return {
     async prepare(reviewed) {
-      await assertNoSystemPairConsole(home);
+      if (!emptySystem) await assertNoSystemPairConsole(home);
       const { current: before, status } = await read('prepare');
       const inventory = await observeStacks(status, call);
       assertSystemPairMembers(before, inventory.targets);
-      if (!inventory.targets.length || before.owner !== before.guardian || before.owner === target)
+      if ((emptySystem && before.owner !== before.backend) || before.owner !== before.guardian || before.owner === target)
         throw Error('A distinct replacement of an active registered system pair is required');
       if ((before.backend === target) !== retained || (retained && !user && (!sha.test(options.previousBackend!) ||
           [before.owner, target].includes(options.previousBackend!))))
@@ -320,10 +329,11 @@ function actionsFor(options: SystemPairUpdateOptions, scope: 'system' | 'user' =
         assertSystemPairMembers(baseline, inventory.targets);
       }
       const plan = await withSystemPairControl(home, before.backendPid, control => createSystemPairAdmission(control, scope).review({
-        protocol: 1, stackAdmissionProtocol: 1, backupOperations: [], instance: home,
+        protocol: 1, ...(!emptySystem && { stackAdmissionProtocol: 1 as const }), backupOperations: [], instance: home,
         systemPair: { hostReview, nativeReview, residentReview, restartSha256: '', intentSha256: '',
           ...(userStops && { userStops }),
-          ...(before.owner === before.backend && { direct: true as const }), ...(projects && { projects }) },
+          ...(before.owner === before.backend && { direct: true as const }), ...(emptySystem && { emptySystem: true as const }),
+          ...(projects && { projects }) },
         before: { ...baseline, console: null, consoleCommit: null }, target: { artifact: target, commit: systemPairCommit(home, target) },
         stacks, infrastructure, excluded: inventory.excluded, watches: [],
       }, reviewed));
@@ -373,7 +383,11 @@ function actionsFor(options: SystemPairUpdateOptions, scope: 'system' | 'user' =
             throw Error('The release or current generation changed before retirement');
         }
       }
-      await assertNoSystemPairConsole(home);
+      if (emptySystem) {
+        const { readRestartConfiguration } = await import('../project/runtime-restart.js');
+        const original = await readRestartConfiguration(home, plan.systemPair!.restartSha256);
+        await assertNoSystemPairConsole(home, original.watchConfig);
+      } else await assertNoSystemPairConsole(home);
       for (const id of new Set([plan.before.backend, target])) {
         if (!isDeepStrictEqual(await cold(id, current.backend, call, !!forward?.systemPair?.direct && id === target), plan.infrastructure))
           throw Error('Infrastructure changed while preparing to retire the system pair');

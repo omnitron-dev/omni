@@ -193,6 +193,97 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
+describe.skipIf(!process.getuid?.())('supervision of a system pair created by the initial installer', () => {
+  const input = { ...request, backend: a };
+  const original = () => path.join(state.home, 'runtime/initial-supervision.original');
+  const intent = () => path.join(state.home, 'runtime/initial-supervision.json');
+  const stamp = async (file: string) => {
+    const s = await fs.lstat(file, { bigint: true });
+    return [s.dev, s.ino, s.birthtimeNs].map(String);
+  };
+  const inspect = async () => (await import('../../src/daemon/initial-docker.js')).initialPairSource(state.home, process.getuid!());
+  beforeEach(async () => {
+    const directory = path.join(state.home, 'execution');
+    await fs.mkdir(directory, { mode: 0o700 });
+    await fs.writeFile(path.join(state.home, 'config.json'), JSON.stringify({ role: 'slave', executionHost: { enabled: true, directory } }));
+    source = JSON.stringify({ ...JSON.parse(source), directory });
+    await fs.writeFile(active, source);
+    state.selected = { ...state.selected, current: a, previous: null, bootstrap: a };
+    const first = { protocol: 1, review: sha('initial'), file: await stamp(active) };
+    await fs.writeFile(path.join(state.home, 'runtime/initial-slave.json'), JSON.stringify(first), { mode: 0o600 });
+    await fs.writeFile(intent(), JSON.stringify({ ...first, execution: await stamp(directory) }), { mode: 0o600 });
+  });
+
+  it('confirms an exact successor and returns the first private inode to the old runtime', async () => {
+    const first = await stamp(active), before = await fs.readFile(intent());
+    const { review } = await command('review', input);
+    expect(await inspect()).toMatchObject({ first: true, source: first });
+    await command('apply', input, review);
+    expect(await stamp(original())).toEqual(first);
+    expect(await inspect()).toMatchObject({ first: false, source: await stamp(active) });
+    await command('verify', input, review);
+    await command('restore', input, review);
+    expect(await stamp(active)).toEqual(first);
+    expect((await fs.stat(active)).nlink).toBe(1);
+    expect(await fs.readFile(active, 'utf8')).toBe(source);
+    expect(await fs.readFile(intent())).toEqual(before);
+    await command('verify-restore', input, review);
+  });
+
+  it('keeps the first witness through another release and its return', async () => {
+    const first = await stamp(active);
+    await command('apply', input, (await command('review', input)).review);
+    const next = { owner: c, guardian: c, backend: c, target: b, revision: 25, hostReview: sha('next') };
+    const { review } = await command('review', next);
+    await command('apply', next, review);
+    expect(await inspect()).toMatchObject({ first: false, source: await stamp(active) });
+    await command('restore', next, review);
+    expect(await inspect()).toMatchObject({ first: false, source: await stamp(active) });
+    expect(await stamp(original())).toEqual(first);
+  });
+
+  it('restores a stopped publication interrupted before the atomic rename without accepting any extra link', async () => {
+    const first = await stamp(active);
+    const { review, from } = await command('review', input);
+    await command('apply', input, review);
+    const applied = JSON.parse(await fs.readFile(receipt(), 'utf8'));
+    await fs.writeFile(receipt(), JSON.stringify({ ...applied, phase: 'publishing', record: from.record, published: undefined }));
+    await fs.rename(original(), active);
+    await fs.link(active, original());
+    state.running = true;
+    await expect(command('restore', input, review)).rejects.toThrow(/running/);
+    expect((await fs.stat(active)).nlink).toBe(2);
+    state.running = false;
+    await command('restore', input, review);
+    expect(await stamp(active)).toEqual(first);
+    expect((await fs.stat(active)).nlink).toBe(1);
+  });
+
+  it('keeps publication and return verifiable after a prior backend handoff', async () => {
+    const handoff = { ...request, backend: c, previousBackend: b };
+    state.selected = { ...state.selected, current: c, previous: b, bootstrap: c };
+    const { review } = await command('review', handoff);
+    await command('apply', handoff, review);
+    await command('verify', handoff, review);
+    await command('restore', handoff, review);
+    await command('verify-restore', handoff, review);
+  });
+
+  it.each(['active', 'anchor', 'intent', 'receipt'])('refuses an unconfirmed %s even after identical file replacement', async fault => {
+    const { review } = await command('review', input);
+    await command('apply', input, review);
+    if (fault === 'intent') await fs.appendFile(intent(), ' ');
+    else if (fault === 'receipt') await fs.unlink(receipt());
+    else {
+      const file = fault === 'active' ? active : original();
+      await fs.rename(file, file + '.moved');
+      await fs.copyFile(file + '.moved', file);
+    }
+    await expect(inspect()).rejects.toThrow();
+    await expect(command('verify', input, review)).rejects.toThrow();
+  });
+});
+
 describe.skipIf(!process.getuid?.())('dedicated instance pair with an independently selected backend', () => {
   it('requires the reviewed host digest and keeps an interrupted predecessor available only for return', async () => {
     for (const hostReview of ['', '0', 'x'.repeat(64)])

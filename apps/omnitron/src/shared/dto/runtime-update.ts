@@ -2,6 +2,7 @@ import type { DaemonStatusDto, IAppDefinition, IEcosystemAppEntry, IEcosystemCon
 import type { IProjectInfo, IStackInfo, SelectedRelease, StackRevalidation, StackStartReview } from './project.js';
 import type { StackExecutionScope } from './stack-execution.js';
 import type { OperationReceipt } from './execution-operations.js';
+import { emptySystemIntent } from '../system-preview.js';
 
 /** Scope of the platform service supervising the runtime. */
 export type ServiceScope = 'user' | 'system';
@@ -258,6 +259,8 @@ export interface RuntimeUpdatePlan {
     /** Cold A/A/A to C/C/C. The candidate consumes the private launch snapshot.
      * The return boots the original backend from the reviewed registration. */
     direct?: true;
+    /** A dedicated node has no application batch to admit on either boot. */
+    emptySystem?: true;
     forwardBoot?: ForwardBoot;
     projects?: SystemPairProject[];
   };
@@ -281,16 +284,36 @@ export interface RuntimeUpdatePlan {
   infrastructure: RuntimeUpdateInfrastructure;
 }
 
+/** A stack admission receipt would instruct even the returning controller to
+ * boot a registered stack. Only a direct, demonstrably vacant system may
+ * omit it. Both private restart reviews and their admission still apply. */
+export function emptySystemPair(plan: RuntimeUpdatePlan): boolean {
+  const { systemPair: pair, before, infrastructure } = plan;
+  const empty = (items: unknown) => Array.isArray(items) && items.length === 0;
+  return pair?.emptySystem === true && pair.direct === true && pair.forwardBoot === undefined &&
+    pair.projects === undefined && pair.userStops === undefined && plan.configuration === undefined &&
+    before.scope === 'system' && before.owner === before.guardian && before.owner === before.backend &&
+    before.ownerCommit === before.backendCommit && before.owner !== plan.target.artifact &&
+    before.ownerCommit !== plan.target.commit && before.console === null && before.consoleCommit === null &&
+    before.applicationChildren === undefined && before.ownerCompilers === undefined && before.backendCompilers === undefined &&
+    before.retiredPids.length === 2 && before.retiredPids.includes(before.backendPid) && before.retiredPids.includes(before.guardianPid) &&
+    plan.consolePublication === undefined && plan.consoleReservation === undefined && plan.stackAdmissionProtocol === undefined &&
+    empty(plan.stacks) && empty(plan.excluded) && empty(plan.watches) && empty(plan.backupOperations) &&
+    infrastructure.coldStackAdmissionProtocol === 1 && infrastructure.runtimeRestartProtocol === 1 &&
+    infrastructure.schemaScope === 'node' && infrastructure.database === null && empty(infrastructure.containers) &&
+    infrastructure.digest === emptySystemIntent;
+}
+
 /** Direct cold replacement relocates the installed launches on C. A always
  * boots its original registered paths on return, including older A builds
  * that predate the direct route. The retained-handoff protocol instead
  * starts C as backend in both directions. Never conflate these authorities. */
 export function directPairConfiguration(plan: RuntimeUpdatePlan): string | undefined {
   const pair = plan.systemPair;
-  if (pair?.direct === undefined) return undefined;
+  if (pair?.direct === undefined && pair?.emptySystem === undefined) return undefined;
   const { before, target, infrastructure } = plan;
-  if (pair.direct !== true || pair.forwardBoot !== undefined || plan.configuration !== undefined ||
-      plan.protocol !== 1 || plan.stackAdmissionProtocol !== 1 ||
+  if (pair?.direct !== true || pair.forwardBoot !== undefined || plan.configuration !== undefined ||
+      plan.protocol !== 1 || (pair.emptySystem === undefined ? plan.stackAdmissionProtocol !== 1 || !plan.stacks.length : !emptySystemPair(plan)) ||
       infrastructure.coldStackAdmissionProtocol !== 1 || infrastructure.runtimeRestartProtocol !== 1 ||
       before.scope !== 'system' || before.owner !== before.guardian || before.owner !== before.backend ||
       before.ownerCommit !== before.backendCommit || before.owner === target.artifact || before.ownerCommit === target.commit ||
@@ -299,7 +322,7 @@ export function directPairConfiguration(plan: RuntimeUpdatePlan): string | undef
       ![before.ownerCommit, target.commit].every(value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value)) ||
       !Number.isSafeInteger(before.revision) || before.revision < 1 || before.revision > Number.MAX_SAFE_INTEGER - 2 ||
       before.console !== null || before.consoleCommit !== null || plan.consolePublication || plan.consoleReservation ||
-      plan.watches.length || plan.backupOperations.length || !plan.stacks.length || plan.stacks.some(stack => stack.preservationRenewal))
+      plan.watches.length || plan.backupOperations.length || plan.stacks.some(stack => stack.preservationRenewal))
     throw Error('Invalid direct system pair restart authority');
   return pair.restartSha256;
 }

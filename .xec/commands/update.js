@@ -245,15 +245,20 @@ async function runUpdate(operation, target, values, options) {
     }
     if (operation === 'deploy') {
       const cancellation = getExecutionSignal();
-      const deliver = values.kind === 'user' ? (await import('../host-update/user-deploy.js')).deployUser : deploy;
-      return deliver(path.resolve(root, target), values, { root, run, progress, signal: cancellation, wait: options.wait,
+      const deliver = values.console ? (await import('../host-update/console-deploy.js')).consoleDeploy :
+        values.kind === 'user' ? (await import('../host-update/user-deploy.js')).deployUser : deploy;
+      const services = { root, run, progress, signal: cancellation, wait: options.wait,
         call: (args, timeout) => invoke(executable, prefix, args, cancellation, timeout),
         stage: (p, builds, beforeStage) => {
           const input = { node: [p.nodeId], requestId: p.requestId, runtime: [p.runtime], managedRegistry: p.managedRegistry };
           return runUpdate('plan', p.version, input, { ...options, progress: () => {}, onProgress: progress, beforeStage,
             published: (cwd, version) => stagePublication(builds, cwd, version, input) });
         },
-      });
+      };
+      const file = values.initial
+        ? await (await import('../host-update/console-deploy.js')).initialConsolePolicy(target, values.initial, services)
+        : path.resolve(root, target);
+      return deliver(file, values, services);
     }
     if (operation === 'host-auto') {
       const cancellation = getExecutionSignal();
@@ -478,8 +483,21 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
       requestId, accepted: values.accepted, review: values.review, relocationEvidence: values.relocationEvidence,
       dryRun: !!(values.dryRun || cmd.optsWithGlobals().dryRun || values.review === undefined),
     }, options));
+  update.command('console <node-id>').allowExcessArguments(false)
+    .description('Offer the first complete update of a dedicated Console installation')
+    .requiredOption('--baseline <file>', 'Original NATIVE.json')
+    .requiredOption('--runtime <directory>', 'Qualified successor runtime')
+    .requiredOption('--release <version>', 'Published package version')
+    .requiredOption('--operator-directory <directory>', 'Verified independent system operator')
+    .requiredOption('--operator-review <digest>', 'SHA-256 of its operator.json')
+    .option('--managed-registry', 'Verify the managed package publication')
+    .action((nodeId, values, cmd) => {
+      if (cmd.optsWithGlobals().dryRun) throw new UserError('Use update deploy --dry-run with an existing policy');
+      return runUpdate('deploy', nodeId, { console: true, initial: { ...values, version: values.release } }, options);
+    });
   update.command('deploy <policy>').allowExcessArguments(false)
     .description('Update one project or a complete qualified Linux host with verification and automatic return')
+    .option('--console', 'Check a platform policy and wait for this exact update to be requested in Console')
     .option('--dry-run', 'Check the policy and observe without staging or activation')
     .option('--review <digest>', 'Pin the reviewed system units or user manager deployment and use the same digest to resume')
     .action(async (name, values, cmd) => {
@@ -487,6 +505,11 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
       const dryRun = !!(values.dryRun || cmd.optsWithGlobals().dryRun);
       await privateFile(file);
       const input = await fs.readJson(file);
+      if (values.console) {
+        if (input?.kind !== 'platform' || dryRun || values.review !== undefined)
+          throw new UserError('--console requires a platform policy without --review or --dry-run');
+        return runUpdate('deploy', file, { console: true }, options);
+      }
       if (input?.kind === 'user') return runUpdate('deploy', file, { dryRun, review: values.review, kind: 'user' }, options);
       if (input?.kind === 'platform') return runUpdate('deploy', file, { dryRun, review: values.review }, options);
       if (values.review !== undefined) throw new UserError('--review is only available for platform deployments');

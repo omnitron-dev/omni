@@ -294,7 +294,7 @@ test('an administrator can prepare a catalog build on a narrow screen before exp
   });
   await page.setViewportSize({ width: 320, height: 740 });
   await page.goto(url + '/workspace.html?view=rollout');
-  await page.getByRole('button', { name: 'Plan update…' }).click();
+  await page.getByRole('button', { name: 'Plan update for backend only…' }).click();
   const dialog = page.getByRole('dialog', { name: 'Plan backend update' });
   const commitField = dialog.getByRole('combobox', { name: 'Target commit' });
   await commitField.press('ArrowDown');

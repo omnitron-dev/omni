@@ -310,9 +310,10 @@ export async function hostPlan(version, values, options = {}) {
     if (direct) {
       const { id, createdAt, updatedAt } = stage;
       if (stage.reason !== null || stage.targets[0].reason !== null || !(Date.parse(updatedAt) >= Date.parse(createdAt)) ||
-          !host.apps.length || baseline.arch !== 'x64' ||
+          (!host.apps.length && (host.stacks.length || stack.length || projectReview.length || reviews.length !== 2)) ||
+          baseline.arch !== 'x64' ||
           ['archive', 'runId'].some(key => baseline[key] === candidate[key]))
-        throw Error('A direct replacement requires an idle qualified Linux stage and live applications');
+        throw Error('A direct replacement requires an idle qualified Linux stage and both previews for an empty system');
       const roles = runtime => ({ owner: runtime, guardian: runtime, backend: runtime });
       return { host, context, pair: { stage: { id, createdAt, updatedAt }, restore: roles(baseline.runtime),
         target: roles(candidate.runtime), selectionVerified: false, recoveryVerified: false } };

@@ -8,6 +8,34 @@ import type { IOmnitronNodesService } from '../shared/dto/services.js';
 import { requireDaemon } from './daemon-required.js';
 import { emitError, emitInfo, emitJson } from './output.js';
 
+export async function fleetInitialReceiver(data: unknown) {
+  let client: ReturnType<typeof createDaemonClient> | undefined;
+  let issuing = false;
+  try {
+    const { initialReceiverRequest, initialReceiverReceipt } = await import('../services/initial-receiver.js');
+    const q = initialReceiverRequest.parse(data);
+    let timeout = receiverInspectionTiming.rpc;
+    if (q.operation === 'install') {
+      const { initialNodePackage } = await import('../services/fleet-receiver-inputs.js');
+      const { descriptor } = await initialNodePackage(q.targetCommit);
+      if (descriptor.entry.artifact !== q.receiverArtifact) throw Error('Different initial receiver artifact');
+      timeout = archiveTiming('receiver', descriptor.entry.bytes).rpc;
+    }
+    client = createDaemonClient(undefined, timeout);
+    if (!(await requireDaemon(client, 'cannot confirm the initial receiver'))) { process.exitCode = 1; return; }
+    const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
+    issuing = q.operation === 'install';
+    const reply = await nodes.extendInitialReceiver(q);
+    if (!isDeepStrictEqual(reply, initialReceiverReceipt(q))) throw Error('Different initial receiver acknowledgement');
+    issuing = false;
+    if (!emitJson(reply)) emitInfo('Initial receiver ' + reply.phase + ' · ' + reply.requestId);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    emitError(issuing ? message + ' Inspect the original request without repeating install.' : message);
+    process.exitCode = 1;
+  } finally { await client?.disconnect(); }
+}
+
 export async function importFleetReceiverCatalog(directory: string, operatorReview: string, file: string, digest: string) {
   try {
     const { catalogReview } = receiverCatalogReview(directory, operatorReview, file, digest);

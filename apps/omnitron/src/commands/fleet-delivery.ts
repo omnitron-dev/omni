@@ -5,7 +5,7 @@ import { checkDeliveryReply } from '../services/fleet-delivery.js';
 import type { IOmnitronNodesService } from '../shared/dto/services.js';
 import { requireDaemon } from './daemon-required.js';
 import { emitError, emitInfo, emitJson } from './output.js';
-import { checkedPairPreview } from '../shared/system-preview.js';
+import { checkedEmptyPairPreview, checkedPairPreview } from '../shared/system-preview.js';
 
 export async function importFleetDelivery(binding: string, options: {
   operatorDirectory: string; hostPlan?: string; planDescriptor?: string;
@@ -17,7 +17,7 @@ export async function importFleetDelivery(binding: string, options: {
 }
 
 export async function fleetSystemPreview(inboxId: string, options: {
-  manifest: string; review: string; project: string; stack: string;
+  manifest: string; review: string; project?: string; stack?: string; empty?: boolean;
 }) {
   // Remote inspection and preview can take 300s + 390s, plus two
   // 45s execution fences, catalog admission and lease confirmations.
@@ -27,7 +27,8 @@ export async function fleetSystemPreview(inboxId: string, options: {
     const request = pairPreviewRequest.parse({ operation: 'preview', inboxId, ...options });
     if (!(await requireDaemon(client, 'cannot inspect the administrative endpoint'))) { process.exitCode = 1; return; }
     const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
-    const result = checkedPairPreview(await nodes.previewSystemPair(request), request);
+    const observed = await nodes.previewSystemPair(request);
+    const result = 'empty' in request ? checkedEmptyPairPreview(observed) : checkedPairPreview(observed, request);
     if (!emitJson(result)) emitInfo('Observed native selection revision ' + result.revision);
   } catch (error) { emitError((error as Error).message); process.exitCode = 1; }
   finally { await client.disconnect(); }

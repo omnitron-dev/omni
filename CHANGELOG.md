@@ -7,7 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- An administrator can request a complete Linux update from Nodes in Console. Xec binds the request to a verified release and an independent rehearsal, then checks the new owner, guardian, backend and installed service files twice before acceptance.
+- Dedicated nodes enrolled through Console can receive their first full update without a placeholder application. Both runtimes must confirm the absence of workloads, containers and pending operations. The original receiver remains available for recovery.
+
 ### Changed
+
+- Local updates share concurrent package manager discovery for identical SDK inputs. A failed lookup can be retried and every consumer keeps its own installation and dependency checks.
 
 - Console reports progress during package transfer, extraction and verification. A completed installation keeps its status action in the same tab so operators can reopen the original result while the node connects.
 - Linux node monitoring now checks the backend under the dedicated service account created by Console, even when the login account has no Omnitron executable on its PATH.

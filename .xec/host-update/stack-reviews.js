@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { checkedEmptyReports } from '../../apps/omnitron/src/shared/system-preview.ts';
 import { component, digest } from './inventory.js';
 
 function retainedResources(infrastructure) {
@@ -34,7 +35,22 @@ export async function compareStackReviews(host, pair, reports, baseline) {
   const runtimes = mixed ? [pair.restore.owner, intermediate, pair.target.owner] : [pair.restore.owner, pair.target.owner];
   if (!runtimes.every(digest) || new Set(runtimes).size !== runtimes.length)
     throw Error('Expected distinct retained runtime hashes');
-  if (!host.stacks.length || reports.length !== host.stacks.length * runtimes.length)
+  if (!host.stacks.length) {
+    if (!direct || pair.handoff !== undefined || pair.fleet !== undefined || host.versions !== undefined ||
+        !isDeepStrictEqual(host.apps, []) || pair.projects !== undefined ||
+        ![pair.restore, pair.target].every(roles => roles.guardian === roles.owner && roles.backend === roles.owner) ||
+        pair.restore.owner !== baseline)
+      throw Error('Only a direct system replacement may review an empty host');
+    const observed = checkedEmptyReports(reports, runtimes);
+    if (observed.some(item => item.ownerId !== host.ownerId || item.epoch !== host.epoch ||
+        !(Date.parse(item.checkedAt) >= Date.parse(stage.updatedAt))))
+      throw Error('Empty system preview predates the stage or differs from the serving owner');
+    const { minutes, infrastructure } = observed[0].backupWindow;
+    return { windowMinutes: minutes, resources: retainedResources(infrastructure),
+      runtimes: observed.map(({ backupWindow: window }) => ({ runtime: window.target, intent: window.infrastructure.digest })),
+      stacks: host.stacks };
+  }
+  if (reports.length !== host.stacks.length * runtimes.length)
     throw Error(mixed ? 'Supply three runtime previews for every running stack' :
       'Supply both runtime previews for every running stack');
   const { tsImport } = await import('tsx/esm/api');

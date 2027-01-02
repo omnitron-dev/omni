@@ -325,8 +325,12 @@ function RolloutView({ nodes, canPlan, canApply, canReconcile, onSettled, operat
             </Typography>
             {selectedId && <Button size="small" disabled={loading} onClick={() => void refresh()}>Check status</Button>}
             {selectedId && <Button size="small" disabled={!!applying} onClick={() => select(null)}>Latest rollout</Button>}
-            {canPlan && <Button size="small" variant="outlined" disabled={!!applying || waiting || receipt?.state === 'running' || receipt?.state === 'planning'} onClick={() => setPlanning(true)}>Plan update…</Button>}
+            {canPlan && <Button size="small" variant="outlined" sx={{ minHeight: 44, maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' }}
+              disabled={!!applying || waiting || receipt?.state === 'running' || receipt?.state === 'planning'} onClick={() => setPlanning(true)}>Plan update for backend only…</Button>}
           </Stack>
+          <Typography variant="body2" color="text.secondary">
+            Advanced operation for backend builds. The owner and guardian stay on their current versions.
+          </Typography>
           {loading && <LinearProgress aria-label="Reading rollout receipt" />}
           {error && <Alert severity="warning" action={<Button color="inherit" size="small" onClick={() => void refresh()}>Retry</Button>}>
             Could not read the rollout receipt. {error}

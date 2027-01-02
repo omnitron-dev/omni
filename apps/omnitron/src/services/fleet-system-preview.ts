@@ -2,15 +2,17 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { FleetPreviewRequest } from '../shared/dto/nodes.js';
 import { shellEscape } from '../shared/shell-escape.js';
-import { checkedPairPreview, previewComponent } from '../shared/system-preview.js';
+import { checkedEmptyPairPreview, checkedPairPreview, previewComponent } from '../shared/system-preview.js';
 import { stageFenceRecipient } from './legacy-stage-fence.js';
 import { checkDeliveryReply, deliveryCommand, type DeliveryAuthority } from './fleet-delivery.js';
 import { loadDelivery } from './fleet-delivery-inputs.js';
 import type { RemoteDeployer } from './remote-deployer.service.js';
 
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
-export const pairPreviewRequest = z.strictObject({ operation: z.literal('preview'),
-  inboxId: z.uuidv4(), manifest: sha, review: sha, project: previewComponent, stack: previewComponent });
+const preview = z.strictObject({ operation: z.literal('preview'), inboxId: z.uuidv4(), manifest: sha, review: sha });
+export const pairPreviewRequest = z.union([
+  preview.extend({ project: previewComponent, stack: previewComponent }), preview.extend({ empty: z.literal(true) }),
+]);
 
 type Authority = Pick<DeliveryAuthority, 'confirm' | 'resolve'> & {
   audit(request: FleetPreviewRequest, phase: string): Promise<void>;
@@ -51,10 +53,12 @@ export async function previewRegisteredPair(data: FleetPreviewRequest, authority
       const argv = ['/usr/bin/env', '-i', 'HOME=/root', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
         installed.node, installed.cli, '--json', 'service', 'system-preview', '--account', account,
         '--instance', instance, '--state', state, '--baseline', operator.builds[0]!.runtime,
-        '--target', operator.builds[1]!.runtime, '--project', q.project, '--stack', q.stack];
+        '--target', operator.builds[1]!.runtime,
+        ...('empty' in q ? ['--empty'] : ['--project', q.project, '--stack', q.stack])];
       const observed = await read(argv.map(shellEscape).join(' '), 390_000);
       await deployer.confirmLease(target, 'confirm both system previews');
-      return checkedPairPreview(observed, q, [operator.builds[0]!.runtime, operator.builds[1]!.runtime]);
+      const runtimes: [string, string] = [operator.builds[0]!.runtime, operator.builds[1]!.runtime];
+      return 'empty' in q ? checkedEmptyPairPreview(observed, runtimes) : checkedPairPreview(observed, q, runtimes);
     });
     await confirm();
     await authority.audit(q, 'observed');

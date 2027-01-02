@@ -7,6 +7,7 @@ import { inboxIdPattern } from '../commands/system-delivery-site.js';
 import { parsePairPlan, type PairPlan } from '../commands/systemd-pair-plan.js';
 import type { FleetTransitionRequest, FleetTransitionReceipt } from '../shared/dto/nodes.js';
 import { shellEscape } from '../shared/shell-escape.js';
+import { emptySystemIntent } from '../shared/system-preview.js';
 import { fleetTransitionTiming } from '../shared/fleet-transition-timing.js';
 import { checkDeliveryReply, deliveryCommand, type DeliveryAuthority } from './fleet-delivery.js';
 import { loadDelivery, recordDelivery, sha } from './fleet-delivery-inputs.js';
@@ -26,7 +27,7 @@ export const transitionRequest = z.strictObject({
 const receipt = z.strictObject({
   phase: z.enum(['prepared', 'accepted', 'rolled-back', 'aborted']),
   nativeReview: digest, residentReview: digest, review: digest, hostReview: digest,
-  applications: z.int().positive(), containers: z.int().nonnegative(), stacks: z.array(z.string()),
+  applications: z.int().nonnegative(), containers: z.int().nonnegative(), stacks: z.array(z.string()),
 });
 type Request = FleetTransitionRequest;
 type Input = { q: Request; binding: PairPlan; delivery: Awaited<ReturnType<typeof loadDelivery>>;
@@ -44,6 +45,10 @@ function requireRecord(dir: string, file: string, expected: unknown) {
 export function checkTransitionReply({ q, binding, prepared }: Input, reply: unknown): FleetTransitionReceipt {
   const result = receipt.parse(reply);
   if (result.hostReview !== binding.hostReview || result.applications !== binding.apps.length ||
+      (result.applications === 0 && (binding.ownerCommit !== binding.backendCommit || binding.previousBackend !== undefined ||
+        binding.projects !== undefined || binding.stacks.length || binding.stackReviews.length ||
+        binding.resources.schemaScope !== 'node' || binding.resources.database !== null ||
+        binding.infrastructureDigest !== emptySystemIntent || result.containers !== 0)) ||
       result.containers !== binding.resources.containers.length ||
       !isDeepStrictEqual([...result.stacks].sort(), binding.stacks) ||
       (q.operation === 'prepare' || q.operation === 'observe-prepare' ? result.phase !== 'prepared' :

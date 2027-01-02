@@ -4,8 +4,54 @@ import { expect, it } from 'vitest';
 import { parsePairPlan, assertPairPlan, checkApplicationChildren } from '../../src/commands/systemd-pair-plan.js';
 import { directPairFixture, systemPairPlanFixture as fixture, systemPairHandoffFixture, systemPairProjectFixture } from './systemd-pair-plan.fixture.js';
 import type { RuntimeUpdatePlan } from '../../src/shared/dto/runtime-update.js';
+import { directPairConfiguration } from '../../src/shared/dto/runtime-update.js';
+import { emptySystemIntent } from '../../src/shared/system-preview.js';
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+it('binds a dedicated direct review to zero resources and just the three native roles', () => {
+  const { raw, real } = directPairFixture();
+  const resources = { schemaScope: 'node' as const, containers: [], database: null };
+  const { projects: _unused, ...pair } = raw.pair;
+  const stackReviews = { ...pair.stackReviews, resources, stacks: [],
+    runtimes: pair.stackReviews.runtimes.map(r => ({ ...r, intent: emptySystemIntent })) };
+  const empty = { ...raw, host: { ...raw.host, apps: [], stacks: [] }, pair: { ...pair, stackReviews } };
+  const binding = parsePairPlan(empty, hash(empty));
+  expect(binding.apps).toEqual([]);
+  const { systemPair, before } = real;
+  delete real.stackAdmissionProtocol;
+  delete systemPair!.projects;
+  systemPair!.hostReview = binding.hostReview;
+  systemPair!.emptySystem = true;
+  before.retiredPids = [before.guardianPid, before.backendPid];
+  real.stacks = [];
+  real.infrastructure = { ...real.infrastructure, ...resources, digest: emptySystemIntent };
+  assertPairPlan(binding, real);
+  expect(directPairConfiguration(real)).toBe(systemPair!.restartSha256);
+  const { emptySystem: _empty, ...missingFlag } = systemPair!;
+  for (const delta of [
+    { before: { ...before, retiredPids: [...before.retiredPids, 500] } },
+    { before: { ...before, scope: 'user' as const } }, { stackAdmissionProtocol: 1 as const },
+    { excluded: fixture().real.stacks.map(({ project, stack }) => ({ project, stack, reason: 'remote' as const })) },
+    { infrastructure: { ...real.infrastructure, database: hash('unexpected') } },
+    { systemPair: { ...systemPair!, projects: [] } }, { systemPair: missingFlag },
+  ]) {
+    const plan = { ...real, ...delta };
+    expect(() => assertPairPlan(binding, plan)).toThrow();
+    expect(() => directPairConfiguration(plan)).toThrow();
+  }
+  for (const changed of [
+    { host: { ...empty.host, apps: raw.host.apps } }, { host: { ...empty.host, stacks: raw.host.stacks } },
+    { pair: { ...empty.pair, projects: raw.pair.projects } }, { schema: 4 }, { schema: 3 },
+    ...[{ resources: { ...resources, database: hash('db') } }, { resources: { ...resources, schemaScope: 'enrolled-node' } },
+      { resources: { ...resources, containers: raw.pair.stackReviews.resources.containers } },
+      { stacks: raw.pair.stackReviews.stacks }, { runtimes: raw.pair.stackReviews.runtimes }]
+      .map(change => ({ pair: { ...empty.pair, stackReviews: { ...stackReviews, ...change } } })),
+  ]) {
+    const value = { ...empty, ...changed };
+    expect(() => parsePairPlan(value, hash(value))).toThrow();
+  }
+});
 
 it('binds a direct replacement of the three incumbent roles and refuses a retained backend on return', () => {
   const { raw, real } = directPairFixture();

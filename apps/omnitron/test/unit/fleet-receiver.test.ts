@@ -8,13 +8,15 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { dataChannelRequest, fromDataChannel } from '../../src/execution/data-channel.js';
 import { checkReceiverReply, completeFleetReceiver, deliverReceiver, verifiedReceiver } from '../../src/services/fleet-receiver.js';
 import { completionReceipt, decodeCompletion, type ReceiverCompletionRequest } from '../../src/shared/dto/receiver-completion.js';
-import { loadReceiver, receiverRequest, type ReceiverRequest } from '../../src/services/fleet-receiver-inputs.js';
+import { initialNodePackage, loadReceiver, receiverRequest, type ReceiverRequest } from '../../src/services/fleet-receiver-inputs.js';
+import { extendInitialReceiver } from '../../src/services/initial-receiver.js';
+import { InitialNodeJournal } from '../../src/services/initial-node-journal.js';
 import { sha } from '../../src/services/fleet-delivery-inputs.js';
 import { stageFenceRecipient } from '../../src/services/legacy-stage-fence.js';
 import { retentionPurpose } from '../../src/shared/receiver-retention.js';
 
 vi.mock('../../src/services/fleet-receiver-inputs.js', async load => ({
-  ...await load<typeof import('../../src/services/fleet-receiver-inputs.js')>(), loadReceiver: vi.fn(),
+  ...await load<typeof import('../../src/services/fleet-receiver-inputs.js')>(), loadReceiver: vi.fn(), initialNodePackage: vi.fn(),
 }));
 const dispose: string[] = [];
 afterEach(() => {
@@ -124,6 +126,105 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
   return { b, authority, steps, uploads, send, alter, input, dir, pin, install, confirmLease, channel,
     publish: () => { occupied = true; }, revoke: () => { revoke = true; } };
 }
+
+// Unlike an ordinary extension, initial-node retained only its catalog, the
+// first installation journal and the original verifier on the recipient.
+async function firstExtension() {
+  const prior = fixture();
+  const next = fixture(prior.pin.nodeId, 'b');
+  const { b, descriptor } = prior.input;
+  const previous = descriptor.entry, candidate = next.input.descriptor.entry;
+  next.input.previous = { inboxId: b.inboxId, b, descriptor, dir: prior.dir,
+    artifact: previous.artifact, manifest: prior.input.q.manifest, review: sha('unused') };
+  const records = new Map<string, unknown>();
+  const store = {
+    kvGetSync<T>(key: string) { return structuredClone(records.get(key) ?? null) as T | null; },
+    kvUpdateSync<T>(key: string, update: (current: T | null) => T) {
+      const value = update(this.kvGetSync<T>(key));
+      records.set(key, structuredClone(value));
+      return value;
+    },
+  };
+  const open = () => new InitialNodeJournal(store, () => {}, error => { throw error; });
+  const first = open();
+  first.start(prior.pin, b.inboxId, previous.commit, async report => {
+    for (const phase of ['preparing', 'transferring', 'installing', 'registering', 'starting', 'verifying'] as const)
+      await report(phase, previous.artifact);
+    return { ownerPid: 5, backendPid: 6, guardianPid: 7 };
+  }, async () => {});
+  await vi.waitFor(() => expect(first.activeCount).toBe(0));
+  const source = first.status(prior.pin);
+  expect(source?.phase).toBe('ready');
+  const request = { nodeId: b.nodeId, endpoint: b.endpointSha256, fingerprint: b.sshFingerprint, requestId: next.b.inboxId,
+    previousCommit: previous.commit, previousArtifact: previous.artifact,
+    targetCommit: candidate.commit, receiverArtifact: candidate.artifact };
+  vi.mocked(initialNodePackage).mockImplementation(async commit =>
+    ({ binary: 'binary', archive: 'archive', descriptor: commit === previous.commit ? descriptor : next.input.descriptor }));
+  const auth = { ...next.authority, audit: vi.fn(async (_phase: string) => {}), authorizeReceiver: vi.fn(async () => {}) };
+  type Channel = Parameters<typeof extendInitialReceiver>[3];
+  const channel: Channel = { ...next.channel,
+    inspectInstalledBundle: vi.fn(async () => ({ commit: previous.commit, managed: {
+      ownerArtifact: previous.artifact, backendArtifact: previous.artifact, applicationAccount: {},
+    } }) as Awaited<ReturnType<Channel['inspectInstalledBundle']>>),
+    async uploadToNode(_, file, remote) {
+      expect(records.get('initial-receiver/1/' + next.b.inboxId)).toMatchObject({ phase: 'transferring' });
+      expect(remote.startsWith('/root/.omnitron-receiver-' + next.b.inboxId + '/')).toBe(true);
+      next.uploads.push(file);
+    },
+  };
+  const send = (operation: ReceiverRequest['operation']) =>
+    extendInitialReceiver({ operation, ...request }, open(), auth, channel);
+  return { ...next, send, request, auth, source, open, records };
+}
+
+it('extends the original passive copy without replacing its verifier, reissuing installation or changing service selection', async () => {
+  const f = await firstExtension();
+  expect(await f.send('review')).toMatchObject({ phase: 'reviewed', activationAuthorized: false });
+  expect(f.uploads).toEqual([]);
+  expect(f.auth.authorizeReceiver).not.toHaveBeenCalled();
+  expect(await f.send('install')).toMatchObject({ phase: 'installed', activationAuthorized: false });
+  expect(f.auth.authorizeReceiver).toHaveBeenCalledWith(f.pin, { id: f.request.requestId, from: f.request.previousCommit,
+    commit: f.request.targetCommit, receiverArtifact: f.request.receiverArtifact, previousArtifact: f.request.previousArtifact });
+  await expect(f.send('install')).rejects.toThrow();
+  expect(await f.send('inspect')).toMatchObject({ phase: 'installed', receiverArtifact: f.request.receiverArtifact });
+  expect(f.open().status(f.pin)).toEqual(f.source);
+  expect(f.uploads).toEqual(['binary', 'archive']);
+  expect(f.install).toHaveBeenCalledTimes(1);
+  expect(f.steps.every(c => !c.includes("'select'") && !c.includes("'-delete'"))).toBe(true);
+});
+
+it('observes the exact initial extension after the native reply was lost, with only the original dispatch on disk', async () => {
+  const f = await firstExtension();
+  await expect(f.send('inspect')).rejects.toThrow();
+  f.install.mockImplementationOnce(() => {
+    expect(f.records.get('initial-receiver/1/' + f.request.requestId)).toMatchObject({ phase: 'issued' });
+    f.publish();
+    throw Error('lost reply');
+  });
+  await expect(f.send('install')).rejects.toThrow(/passive install/);
+  await expect(f.send('install')).rejects.toThrow();
+  expect((await f.send('inspect')).phase).toBe('installed');
+  f.request.requestId = randomUUID();
+  await expect(f.send('inspect')).rejects.toThrow();
+  expect(f.install).toHaveBeenCalledTimes(1);
+});
+
+it('requires an approved Console request, the exact predecessor, both verified distributions and the live administrative pin', async () => {
+  const f = await firstExtension();
+  f.auth.authorizeReceiver.mockRejectedValueOnce(Error('No active platform approval'));
+  await expect(f.send('install')).rejects.toThrow(/approval/);
+  const original = { ...f.request };
+  for (const changed of [{ previousArtifact: sha('wrong') }, { receiverArtifact: sha('other') }, { endpoint: sha('moved') },
+    { previousCommit: 'c'.repeat(40) }, { requestId: f.source!.id }]) {
+    Object.assign(f.request, original, changed);
+    await expect(f.send('install')).rejects.toThrow();
+  }
+  Object.assign(f.request, original);
+  f.alter.mockImplementation((command, stdout) => command.includes(f.source!.id + '/verify-tree') ? 'changed' : stdout);
+  await expect(f.send('install')).rejects.toThrow(/previous release/);
+  expect(f.install).not.toHaveBeenCalled();
+  expect(f.uploads).toEqual([]);
+});
 
 async function extension() {
   const prior = fixture();

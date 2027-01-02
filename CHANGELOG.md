@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.50] - 2027-01-02
+
 ### Added
 
 - A trusted storage scheduler can bind recovery to a single successor session. With `retainCommit` enabled on a new journal, the scheduler can also look up a settled operation by its original key and approval after a later batch has started. Acknowledge the receipt only after committing the local result.

@@ -1,6 +1,6 @@
 {
   "name": "@omnitron-dev/titan-notifications",
-  "version": "0.4.49",
+  "version": "0.4.50",
   "description": "Notifications module for Titan framework with multi-channel delivery, Rotif messaging, and DLQ",
   "author": "LuxQuant",
   "license": "MIT",

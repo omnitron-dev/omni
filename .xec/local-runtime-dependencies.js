@@ -120,6 +120,37 @@ function addedExportLinks(source, projects, lists, files, keyOf, installed) {
   }
 }
 
+// A coordinated patch release still needs a real frozen install: pnpm
+// records workspace versions. Only seed it from the exact preceding graph.
+function releaseLinks(source, projects, lists, files, keyOf, installed) {
+  const prior = new Map(), links = new Map(), packages = new Map();
+  let version, previous;
+  for (const [root, pkg] of projects) {
+    if (root === '.' || pkg.private === true) continue;
+    const file = path.join(root, 'package.json'), item = lists.get(file);
+    if (!item || !/^(apps|packages)\/[^/]+$/.test(root) || packages.has(pkg.name) ||
+        typeof pkg.version !== 'string' || !/^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.[1-9]\d{0,8}$/.test(pkg.version)) return;
+    version ??= pkg.version;
+    if (version !== pkg.version) return;
+    previous ??= version.replace(/\d+$/, patch => String(Number(patch) - 1));
+    prior.set(file, fingerprint(JSON.stringify({ ...pkg, version: previous }, null, 2) + item.suffix));
+    const target = path.join(source, root);
+    packages.set(pkg.name, target);
+    links.set(path.join('node_modules', pkg.name), target);
+  }
+  if (!prior.size || keyOf(files.map(entry => prior.has(entry[0]) ? [entry[0], prior.get(entry[0])] : entry)) !== installed) return;
+  for (const [root, pkg] of projects) {
+    for (const deps of [pkg.dependencies, pkg.devDependencies, pkg.peerDependencies, pkg.optionalDependencies]) {
+      for (const [name, range] of Object.entries(deps ?? {})) {
+        if (!packages.has(name)) continue;
+        if (range !== 'workspace:*' || ![pkg.dependencies, pkg.devDependencies].some(d => d?.[name] === range)) return;
+        links.set(path.join(root, 'node_modules', name), packages.get(name));
+      }
+    }
+  }
+  return links;
+}
+
 // Hooks and source-dependent installs cannot be represented by the frozen
 // manifest contract. They continue through the ordinary installer.
 async function inputs(source, env, command, signal, receipt, pnpmExec) {
@@ -240,8 +271,11 @@ async function inputs(source, env, command, signal, receipt, pnpmExec) {
   const toolchain = fingerprint(JSON.stringify([versions, tools.map(([, digest]) => digest)]));
   const input = { key, roots: roots.sort(), executables, installEnv, assertCurrent, toolchain };
   if (!copies && lists.size) {
-    if (strict && !override && receipt?.key && receipt.key !== key && (!receipt.extension || receipt.extension === key))
+    if (strict && !override && receipt?.key && receipt.key !== key && (!receipt.extension || receipt.extension === key)) {
       input.added = addedExportLinks(source, projects, lists, files, keyOf, receipt.key);
+      if (!input.added && !receipt.extension && workspace.private === true)
+        input.release = releaseLinks(source, projects, lists, files, keyOf, receipt.key);
+    }
     const links = new Map();
     const projected = files.map(entry => {
       const item = lists.get(entry[0]);
@@ -321,8 +355,9 @@ export function preparationTimer(progress, stage, counts = () => '', throttleMs 
 
 // The receipt is for the graph *before* Turbo runs. Never bless post-build
 // changes. Check every file, mode, link and name before executing a hit.
-async function seal(source, roots, signal, executables, progress, requiredLinks) {
+async function seal(source, roots, signal, executables, progress, requiredLinks, refresh) {
   const graph = hash(), metadata = [], links = new Map();
+  const original = refresh?.digest && hash(), state = path.join('node_modules', stateFile);
   let files = 0, totalBytes = 0n;
   const scanned = preparationTimer(progress, 'seal bytes', () =>
     ' entries=' + metadata.length + ' files=' + files + ' bytes=' + totalBytes);
@@ -334,6 +369,8 @@ async function seal(source, roots, signal, executables, progress, requiredLinks)
     if (!stat || !privateOwner(stat) || stat.dev !== device) throw Error('Foreign dependency entry');
     const mode = Number(stat.mode), before = stamp(stat);
     metadata.push([file, before]);
+    if (refresh && name === state && (!stat.isFile() || stat.nlink !== 1n))
+      throw Error('Invalid workspace state during release refresh');
     if (stat.isSymbolicLink()) {
       const target = await fs.readlink(file);
       const dest = path.resolve(path.dirname(file), target);
@@ -362,8 +399,18 @@ async function seal(source, roots, signal, executables, progress, requiredLinks)
     } else throw Error('Unsupported dependency entry');
   };
   const read = async ({ row, file, before, size }, slot) => {
+    // A refresh is two snapshots in this same locked invocation. The first
+    // read every byte. Reopen changed files and always read pnpm's new state.
+    const verified = original && refresh.files.get(row[0]);
+    if (row[0] !== state && verified?.before === before) {
+      row[2] = verified.digest;
+      return;
+    }
     buffers[slot] ??= Buffer.allocUnsafe(chunkSize + 1);
     row[2] = await bytes(file, before, signal, { buffer: buffers[slot] });
+    if (refresh && !original) refresh.files.set(row[0], { before, digest: row[2] });
+    if (original && row[0] === state && verified.digest === row[2])
+      throw Error('Stale workspace state after release refresh');
     totalBytes += size;
     if (++files % 1024 === 0) scanned(false);
   };
@@ -394,11 +441,21 @@ async function seal(source, roots, signal, executables, progress, requiredLinks)
     // name, then hash the original v1 row order.
     work.sort((a, b) => Number(a.written - b.written || a.ino - b.ino));
     await settle(work, signal, read);
-    for (const row of rows) graph.update(JSON.stringify(row)).update('\0');
+    for (const row of rows) {
+      const encoded = JSON.stringify(row);
+      graph.update(encoded).update('\0');
+      // The only permitted content change is pnpm's validation record.
+      // Reconstruct v1 with its old hash to prove every other row still agrees.
+      if (original) original.update(row[0] === state
+        ? JSON.stringify([row[0], row[1], refresh.files.get(state).digest]) : encoded).update('\0');
+    }
     if (i < pending.length) scanned(false);
   }
-  const aliases = [...links.values()];
-  graph.update(JSON.stringify(aliases.map(link => link.names.sort()).sort((a, b) => a[0] < b[0] ? -1 : 1)));
+  const aliases = JSON.stringify([...links.values()].map(link => link.names.sort()).sort((a, b) => a[0] < b[0] ? -1 : 1));
+  graph.update(aliases);
+  if (refresh && !refresh.files.has(state)) throw Error('Missing workspace state during release refresh');
+  if (original && original.update(aliases).digest('hex') !== refresh.digest)
+    throw Error('Locked dependencies changed during release refresh');
   scanned();
   let checked = 0;
   const rechecked = preparationTimer(progress, 'seal metadata', () =>
@@ -437,10 +494,10 @@ async function acquire(base, stage) {
 
 // Keep the true installation key. After an addition only that same
 // extension can reuse it again; removing or replacing it must reinstall.
-const matching = (receipt, input) => Boolean(input.added) || (!receipt?.extension &&
+const matching = (receipt, input) => Boolean(input.added || input.release) || (!receipt?.extension &&
   (receipt?.key === input.key || Boolean(input.linkedKey && receipt?.linkedKey === input.linkedKey)));
 
-async function attach(source, previous, receipt, input, signal, progress) {
+async function attach(source, previous, receipt, input, signal, progress, refresh) {
   if (!matching(receipt, input) || !Array.isArray(receipt.indices) || !receipt.indices.includes(0)) return false;
   const moved = [];
   const attached = preparationTimer(progress, 'attach', () => ' roots=' + moved.length);
@@ -456,8 +513,8 @@ async function attach(source, previous, receipt, input, signal, progress) {
     attached();
     // A workspace declaration alone cannot prove that pnpm linked it.
     // Require the actual links before accepting a pack list or export change.
-    const links = receipt.key !== input.key ? new Map(input.added ?? input.links) : undefined;
-    if (receipt.digest !== await seal(source, receipt.indices.map(i => input.roots[i]), signal, input.executables, progress, links))
+    const links = receipt.key !== input.key ? new Map(input.release ?? input.added ?? input.links) : undefined;
+    if (receipt.digest !== await seal(source, receipt.indices.map(i => input.roots[i]), signal, input.executables, progress, links, refresh))
       throw Error('Dependency snapshot changed');
     return true;
   } catch {
@@ -467,7 +524,7 @@ async function attach(source, previous, receipt, input, signal, progress) {
   }
 }
 
-async function capture(source, input, signal, progress) {
+async function capture(source, input, signal, progress, refresh) {
   const indices = [];
   for (const [i, root] of input.roots.entries()) {
     const dir = path.join(source, root, 'node_modules');
@@ -478,7 +535,8 @@ async function capture(source, input, signal, progress) {
     indices.push(i);
   }
   if (!indices.includes(0)) return;
-  const digest = await seal(source, indices.map(i => input.roots[i]), signal, input.executables, progress);
+  const digest = await seal(source, indices.map(i => input.roots[i]), signal, input.executables, progress,
+    refresh && new Map(input.release), refresh);
   return { key: input.key, indices, digest };
 }
 
@@ -570,7 +628,19 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
       ? { protocol: 1, revision: history.revision, toolchain: input.toolchain } : undefined;
     inspected();
     let receipt;
-    if (input && await runBuildPhase(base, 'install', signal, execution => attach(source, cache.previous, cache.receipt, input, execution, progress))) {
+    const refresh = input?.release && { files: new Map() };
+    const attached = input && await runBuildPhase(base, 'install', signal, execution =>
+      attach(source, cache.previous, cache.receipt, input, execution, progress, refresh));
+    if (!attached) refresh?.files.clear();
+    if (attached && refresh) {
+      await input.assertCurrent();
+      progress('Refreshing workspace versions on verified locked dependencies');
+      await install(source, input.installEnv);
+      receipt = await runBuildPhase(base, 'build', signal, execution =>
+        capture(source, input, execution, progress, { ...refresh, digest: cache.receipt.digest }));
+      refresh.files.clear();
+      if (!receipt) throw Error('Unconfirmed dependency layout after release refresh');
+    } else if (attached) {
       receipt = input.added ? { ...cache.receipt, extension: input.key } : cache.receipt;
       progress('Reusing verified locked dependencies from an earlier local build');
     } else {
@@ -598,7 +668,7 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
     const pristine = receipt && (await inspect(original))?.isFile() ? path.join(stage, 'workspace-state') : null;
     if (pristine) await fs.copyFile(original, pristine, fs.constants.COPYFILE_EXCL);
     signal.throwIfAborted();
-    const buildEnv = receipt?.extension
+    const buildEnv = receipt?.extension || (attached && refresh)
       ? { ...input.installEnv, pnpm_config_verify_deps_before_run: 'error' } : inspectedInputs?.installEnv ?? env;
     const result = await build(source, buildEnv);
     signal.throwIfAborted();

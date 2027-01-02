@@ -49,6 +49,7 @@ async function fixture(t) {
       options.installs++;
       await options.duringInstall?.(cwd);
       const graph = path.join(cwd, 'node_modules');
+      if (options.onRefresh && await fs.lstat(graph).catch(() => null)) return options.onRefresh(cwd, graph);
       await missing(graph);
       await fs.mkdir(graph);
       await fs.writeFile(path.join(graph, 'lib.js'), 'abcd');
@@ -610,6 +611,69 @@ test('any lockfile, manifest, policy, patch, tool, environment or config change 
   assert.equal(f.installs, Object.keys(f.files).length + 4);
 });
 
+async function patchRelease(t, mode) {
+  const f = await fixture(t);
+  f.files['package.json'] = json({ ...f.pkg, private: true });
+  f.files['pnpm-workspace.yaml'] += '  - apps/cli/web\nverifyDepsBeforeRun: error\n';
+  f.files['apps/cli/web/package.json'] = json({ name: 'web', private: true,
+    devDependencies: { cli: mode === 'range' ? 'workspace:^' : 'workspace:*' } });
+  f.nested = mode === 'missing' ? null : mode === 'wrong' ? '..' : '../..';
+  if (mode === 'injection') f.env.pnpm_config_inject_workspace_packages = 'true';
+  if (mode === 'verify') f.env.pnpm_config_verify_deps_before_run = 'false';
+  const manifest = { name: 'cli', files: ['dist'], version: '1.0.1' };
+  if (mode === 'hook') manifest.scripts = { postinstall: 'node prepare.js' };
+  f.files['apps/cli/package.json'] = json(manifest);
+  await f.prepare();
+  if (mode === 'field') manifest.description = 'new';
+  if (mode === 'lock') f.files['pnpm-lock.yaml'] += 'settings: {}\n';
+  if (mode === 'data') await fs.writeFile(path.join(f.modules, 'lib.js'), 'zzzz');
+  if (mode === 'link') {
+    const target = path.join(path.dirname(f.modules), '2/cli');
+    await fs.unlink(target);
+    await fs.symlink('..', target);
+  }
+  manifest.version = mode === 'downgrade' ? '1.0.0' : mode === 'jump' ? '1.0.3' : '1.0.2';
+  f.files['apps/cli/package.json'] = json(manifest);
+  return f;
+}
+
+test('a coordinated patch can seed only the next frozen install with proved direct workspace links', supported, async t => {
+  for (const mode of ['missing', 'wrong', 'link', 'data', 'field', 'lock', 'range', 'verify', 'injection', 'hook', 'downgrade', 'jump']) {
+    const f = await patchRelease(t, mode);
+    // The regular fixture installer refuses a non-empty graph.
+    await f.prepare();
+    assert.equal(f.installs, 2, mode);
+  }
+});
+
+test('a failed workspace refresh never builds, publishes or repeats an install', supported, async t => {
+  for (const mode of ['failure', 'data', 'extra', 'state', 'stale', 'link', 'cancel']) {
+    const f = await patchRelease(t);
+    const controller = new AbortController();
+    f.onRefresh = async (cwd, graph) => {
+      if (mode === 'failure') throw Error('package manager failed');
+      if (mode !== 'stale') await fs.writeFile(path.join(graph, '.pnpm-workspace-state-v1.json'), 'updated state');
+      if (mode === 'data') await fs.writeFile(path.join(graph, 'lib.js'), 'zzzz');
+      if (mode === 'extra') await fs.writeFile(path.join(graph, 'unexpected'), 'file');
+      if (mode === 'state') await fs.unlink(path.join(graph, '.pnpm-workspace-state-v1.json'));
+      if (mode === 'link') {
+        const file = path.join(cwd, 'apps/cli/web/node_modules/cli');
+        await fs.unlink(file);
+        await fs.symlink('..', file);
+      }
+      if (mode === 'cancel') controller.abort(Error('cancelled refresh'));
+    };
+    let built = false;
+    const expected = { failure: /package manager failed/, cancel: /cancelled refresh/, stale: /Stale workspace state/,
+      link: /direct workspace dependency link/ };
+    await assert.rejects(f.prepare(() => { built = true; }, controller.signal),
+      expected[mode] ?? /Locked dependencies changed during release refresh/, mode);
+    assert.equal(built, false, mode);
+    assert.equal(f.installs, 2, mode);
+    assert.equal(JSON.parse(await fs.readFile(path.dirname(f.modules) + '.json')).receipt, undefined, mode);
+  }
+});
+
 test('dependency input comparison preserves legacy receipts and the complete installation key', supported, async t => {
   const f = await fixture(t);
   const file = path.dirname(f.modules) + '.json';
@@ -911,6 +975,73 @@ test('a replaced slot cannot move someone else’s directory to the cleanup queu
   assert.equal(await fs.readFile(keep, 'utf8'), 'retained');
 });
 
+test('real offline pnpm refreshes a coordinated patch on the sealed graph and validates the new versions', supported, async t => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'local-runtime-versions-')));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: base, XDG_CONFIG_HOME: path.join(base, 'config'),
+    pnpm_config_offline: 'true', pnpm_config_store_dir: path.join(base, 'store') };
+  for (const key of Object.keys(env)) if (/^p?npm_config_verify_deps_before_run$/i.test(key)) delete env[key];
+  const { packageManager } = JSON.parse(await fs.readFile(new URL('../../package.json', import.meta.url)));
+  const [manager] = (await fs.readFile(new URL('../../pnpm-lock.yaml', import.meta.url), 'utf8')).split('\n---\n');
+  const run = (cwd, exe, args, childEnv = env) => releaseCommand(cwd, exe, args, { env: childEnv, envMode: 'replace' });
+  const state = path.join('node_modules', '.pnpm-workspace-state-v1.json');
+  const installs = [], progress = [];
+  const open = fs.open;
+  let reads = 0;
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    if (path.basename(file) === '.modules.yaml') reads++;
+    return open(file, ...args);
+  });
+  let lock;
+  const command = async (cwd, exe, args, signal, childEnv) => {
+    if (exe !== 'pnpm' || args[0] !== 'install') return run(cwd, exe, args, childEnv);
+    assert.deepEqual(args, ['install', '--frozen-lockfile']);
+    const file = path.join(cwd, 'node_modules/.modules.yaml');
+    const old = await fs.lstat(file).catch(() => null);
+    installs.push(old ? 'refresh' : 'cold');
+    if (old) {
+      // The real verifier must reject stale workspace project versions.
+      await assert.rejects(run(cwd, 'pnpm', ['exec', process.execPath, '--version']), /ERR_PNPM_VERIFY_DEPS_BEFORE_RUN/);
+    }
+    await run(cwd, exe, args, childEnv);
+    if (old) assert.equal((await fs.lstat(file)).ino, old.ino);
+  };
+  for (const [version, leaf] of [['1.0.1'], ['1.0.2'], ['1.0.2'], ['1.0.3'], ['1.0.4', '1.0.3']]) {
+    const stage = path.join(base, randomUUID()), source = path.join(stage, 'source');
+    const write = (file, value) => fs.writeFile(path.join(source, file), value);
+    for (const dir of ['apps/api/web', 'packages/core', 'packages/leaf'])
+      await fs.mkdir(path.join(source, dir), { recursive: true });
+    await write('package.json', json({ name: 'local', private: true, packageManager }));
+    await write('pnpm-workspace.yaml',
+      'nodeLinker: hoisted\nverifyDepsBeforeRun: error\npackages:\n  - apps/*\n  - apps/api/web\n  - packages/*\n');
+    await write('apps/api/package.json', json({ name: '@example/api', version, files: ['dist'],
+      dependencies: { '@example/core': 'workspace:*' } }));
+    await write('packages/core/package.json', json({ name: '@example/core', version, files: ['dist'] }));
+    await write('packages/leaf/package.json', json({ name: '@example/leaf', version: leaf ?? version, files: ['dist'] }));
+    await write('apps/api/web/package.json', json({ name: 'web', private: true, devDependencies: { '@example/api': 'workspace:*' } }));
+    await write('apps/api/web/read.cjs', "console.log(require('@example/api/package.json').version)");
+    if (!lock) {
+      await write('pnpm-lock.yaml', manager + "\n---\nlockfileVersion: '9.0'\n");
+      await run(source, 'pnpm', ['install', '--lockfile-only', '--offline', '--no-frozen-lockfile']);
+      lock = await fs.readFile(path.join(source, 'pnpm-lock.yaml'), 'utf8');
+    } else await write('pnpm-lock.yaml', lock);
+    await run(source, 'git', ['init', '--quiet']);
+    await run(source, 'git', ['add', '.']);
+    const prior = reads;
+    await withLocalDependencies({ base, stage, command, env: { ...env }, signal: new AbortController().signal,
+      progress: line => progress.push(line) }, async (cwd, buildEnv) => {
+      assert.equal(reads - prior, 1, 'unchanged payload is read exactly once in this preparation');
+      const info = JSON.parse(await fs.readFile(path.join(cwd, state)));
+      assert.equal(info.projects[path.join(cwd, 'apps/api')].version, version);
+      assert.equal(info.projects[path.join(cwd, 'packages/leaf')].version, leaf ?? version);
+      assert.equal(await run(cwd, 'pnpm', ['exec', process.execPath, 'apps/api/web/read.cjs'], buildEnv), version);
+    });
+  }
+  assert.deepEqual(installs, ['cold', 'refresh', 'refresh', 'cold']);
+  assert.equal(progress.filter(line => line.startsWith('Refreshing workspace versions')).length, 2);
+  assert.equal(progress.filter(line => line.startsWith('Reusing verified')).length, 1);
+});
+
 test('real pnpm verifies one new subpath through a nested workspace importer without installing twice', supported, async t => {
   const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'local-runtime-export-')));
   t.after(() => fs.rm(base, { recursive: true, force: true }));
@@ -972,6 +1103,8 @@ test('local-runtime performs one real offline frozen install across two pnpm exe
   t => checkProducer(t, 'files'));
 test('local-runtime restores mandatory pnpm validation for an added export under a pnpm exec launcher', supported,
   t => checkProducer(t, 'exports'));
+test('local-runtime refreshes a patch version and restores strict verification under a pnpm exec launcher', supported,
+  t => checkProducer(t, 'version'));
 
 async function checkProducer(t, change) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'local-runtime-producer-')));
@@ -1008,12 +1141,17 @@ async function checkProducer(t, change) {
     if (opts?.envMode === 'replace') assert.equal(opts.env.PATH, expectedPath);
     if (exe === 'git' || exe === '/bin/rm') return releaseCommand(cwd, exe, args, opts);
     if (exe === 'pnpm') {
-      if (args[0] === 'install') events.push(args[0]);
+      if (args[0] === 'install') {
+        if (contents === 'second' && change === 'version') {
+          assert.equal(await fs.realpath(path.join(cwd, 'node_modules/example')), path.join(cwd, 'packages/lib'));
+          events.push('refresh');
+        } else events.push(args[0]);
+      }
       assert.equal(opts.envMode, 'replace');
       assert.equal(opts.env.pnpm_config_store_dir, path.join(root, 'store'));
       assert.equal(Object.hasOwn(opts.env, 'CODEX_THREAD_ID'), false);
       if (args[0] === 'exec') {
-        if (contents === 'second' && change === 'exports') {
+        if (contents === 'second' && change !== 'files') {
           assert.equal(opts.env.pnpm_config_verify_deps_before_run, 'error');
           // A stale importer must stop pnpm before it runs the requested program.
           const rootManifest = path.join(cwd, 'package.json');
@@ -1049,6 +1187,7 @@ async function checkProducer(t, change) {
       await git('clone', '--quiet', '--local', repo, next);
       repo = next;
       if (change === 'files') pkg.files.push('bin/helper.js');
+      else if (change === 'version') pkg.version = '1.0.1';
       else pkg.exports['./extra'] = extra;
       await fs.writeFile(path.join(repo, 'packages/lib/package.json'), json(pkg));
     }
@@ -1070,11 +1209,13 @@ async function checkProducer(t, change) {
     await withLocalRuntime(repo, cache, run, line => progress.push(line), async () => 'staged', { instance: path.join(root, 'instance') });
     assert.equal(process.env.PATH, launcher.PATH);
     assert.equal(process.env.pnpm_config_verify_deps_before_run, 'false');
-    if (contents === 'second') assert.deepEqual(events, ['install', 'check', 'seal', 'check', 'seal']);
+    if (contents === 'second') assert.deepEqual(events, ['install', 'check', 'seal',
+      ...(change === 'version' ? ['refresh'] : []), 'check', 'seal']);
   }
-  assert.deepEqual(events.slice(5), ['install', 'check', 'seal']);
+  assert.deepEqual(events.slice(change === 'version' ? 6 : 5), ['install', 'check', 'seal']);
   assert.ok(progress.some(line => line.includes('ambiguous launcher path')));
-  assert.equal(progress.filter(line => line.startsWith('Reusing verified locked dependencies')).length, 1);
-  assert.equal(progress.filter(line => line.includes('seal bytes done')).length, 2);
+  const expected = change === 'version' ? 'Refreshing workspace versions' : 'Reusing verified locked dependencies';
+  assert.equal(progress.filter(line => line.startsWith(expected)).length, 1);
+  assert.equal(progress.filter(line => line.includes('seal bytes done')).length, change === 'version' ? 3 : 2);
   assert.equal(progress.filter(line => /^Local preparation checkout done elapsedMs=\d+$/.test(line)).length, 3);
 }

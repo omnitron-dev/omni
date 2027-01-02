@@ -326,7 +326,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - suite: application
+          - suite: application-1
+            shard: '1/3'
+            filter: '@omnitron-dev/omnitron'
+            timeout: 55
+          - suite: application-2
+            shard: '2/3'
+            filter: '@omnitron-dev/omnitron'
+            timeout: 55
+          - suite: application-3
+            shard: '3/3'
             filter: '@omnitron-dev/omnitron'
             timeout: 55
           - suite: packages
@@ -456,26 +465,48 @@ jobs:
       # Owns a unique Compose project and tears it down on success or failure.
       # The Console test command selects UI tests already included by the Omnitron suite.
       # Packages are already built; keep forced tests without rebuilding prerequisites.
-      # Start the serial application suite immediately on an independent runner.
-      - run: pnpm test:ci --only --filter="$SUITE_FILTER" --filter='!@omnitron/console' --log-order=stream --log-prefix=task
+      # Keep files serial on each host. Each shard has its own ports, databases and home.
+      - name: Run workspace tests and record the files Vitest actually ran
+        shell: bash
         env:
           SUITE_FILTER: ${{ matrix.filter }}
-          OMNITRON_TEST_GATEWAY_LUA: ${{ matrix.suite == 'application' && 'true' || 'false' }}
+          SHARD: ${{ matrix.shard }}
+          OMNITRON_TEST_GATEWAY_LUA: ${{ matrix.suite != 'packages' && 'true' || 'false' }}
           TEST_REQUIRE_DATABASE_DOCKER: 'true'
           OMNITRON_HOME: ${{ runner.temp }}/omnitron-test-home
           OMNITRON_TEST_EVIDENCE_DIR: ${{ runner.temp }}/omnitron-verification
           OMNITRON_TEST_SOURCE_COMMIT: ${{ github.sha }}
-      - name: Require the Linux gateway round trip for this commit
-        if: matrix.suite == 'application'
         run: |
-          test "$(cat "$RUNNER_TEMP/omnitron-verification/gateway-lua-linux.sha")" = "$GITHUB_SHA"
+          set -euo pipefail
+          mkdir -p "$OMNITRON_TEST_EVIDENCE_DIR"
+          report="$RUNNER_TEMP/application-report.json"
+          args=()
+          if [[ -n "$SHARD" ]]; then
+            args=(-- "--shard=$SHARD" --reporter=default --reporter=json "--outputFile.json=$report")
+          fi
+          if [[ "$SHARD" == 1/3 ]]; then
+            pnpm --dir apps/omnitron exec vitest list --filesOnly --json |
+              jq -ce --arg root "$GITHUB_WORKSPACE/apps/omnitron/" 'map(.file | ltrimstr($root))' \
+                > "$OMNITRON_TEST_EVIDENCE_DIR/expected.list"
+          fi
+          pnpm test:ci --only --filter="$SUITE_FILTER" --filter='!@omnitron/console' \
+            --log-order=stream --log-prefix=task "${args[@]}"
+          if [[ -n "$SHARD" ]]; then
+            jq -ce --arg root "$GITHUB_WORKSPACE/apps/omnitron/" '
+              select(.success == true and (.testResults | length > 0) and all(.testResults[]; .status == "passed"))
+              | .testResults | map(.name | ltrimstr($root))
+            ' "$report" > "$OMNITRON_TEST_EVIDENCE_DIR/actual.list"
+          fi
       - name: Preserve bounded verification receipts
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verification-receipts-${{ matrix.suite }}
           overwrite: true
-          path: ${{ runner.temp }}/omnitron-verification/*.json
+          path: |
+            ${{ runner.temp }}/omnitron-verification/*.json
+            ${{ runner.temp }}/omnitron-verification/*.list
+            ${{ runner.temp }}/omnitron-verification/gateway-lua-linux.sha
           if-no-files-found: error
           retention-days: 14
 
@@ -496,9 +527,39 @@ jobs:
         run: |
           test "$SUITES_RESULT" = success
           test "$BROWSER_RESULT" = success
-          for suite in application packages; do
+          for suite in application-{1,2,3} packages; do
             gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-              --name "verification-receipts-$suite" --dir "$RUNNER_TEMP/omnitron-verification"
+              --name "verification-receipts-$suite" --dir "$RUNNER_TEMP/parts/$suite"
+          done
+      - name: Verify full application coverage and Linux receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/parts"
+          jq -es '
+            def valid: type == "array" and length > 0 and all(.[]; type == "string" and length > 0);
+            length == 4 and all(.[]; valid) and
+              (.[0] as $full | (.[1:] | add) as $ran |
+                ($full | length) == ($full | unique | length) and ($full | sort) == ($ran | sort))
+          ' application-1/expected.list application-{1,2,3}/actual.list
+          shopt -s nullglob
+          gateway=(application-*/gateway-lua-linux.sha)
+          test "${#gateway[@]}" = 1
+          test "$(cat "${gateway[0]}")" = "$GITHUB_SHA"
+          output="$RUNNER_TEMP/omnitron-verification"
+          mkdir -p "$output"
+          for profile in pipeline msgpack; do
+            if [[ "$profile" == pipeline ]]; then
+              receipts=(application-*/pipeline-*.json)
+            else
+              receipts=(packages/msgpack-*.json)
+            fi
+            test "${#receipts[@]}" = 1
+            jq -es --arg sha "$GITHUB_SHA" --arg profile "$profile" '
+              length == 1 and (.[0] | .schemaVersion == 1 and .profile == $profile and
+                .sourceCommit == $sha and .verdict == "matched")
+            ' "${receipts[0]}"
+            cp "${receipts[0]}" "$output/"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

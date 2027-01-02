@@ -6,6 +6,106 @@ import { delimiter, dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import policy from '../../.xec/release-policy.mjs';
+
+const { parse } = createRequire(new URL('../../apps/omnitron/package.json', import.meta.url))('yaml');
+const { jobs } = parse(await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8'));
+const suites = jobs['workspace-suites'];
+const aggregate = jobs['workspace-tests'];
+
+test('CI partitions only Omnitron and Xec monitors every prerequisite of full workspace tests', () => {
+  const rows = suites.strategy.matrix.include;
+  assert.deepEqual(rows.map(({ suite, shard, filter }) => [suite, shard, filter]).sort(), [
+    ['application-1', '1/3', '@omnitron-dev/omnitron'],
+    ['application-2', '2/3', '@omnitron-dev/omnitron'],
+    ['application-3', '3/3', '@omnitron-dev/omnitron'],
+    ['packages', undefined, '!@omnitron-dev/omnitron'],
+  ]);
+  assert.equal(suites.strategy['fail-fast'], false);
+  assert.deepEqual([...aggregate.needs].sort(), ['console-browser', 'workspace-suites']);
+  assert.ok(policy.qualification.jobs.includes(aggregate.name));
+  assert.deepEqual([...policy.qualification.workspacePrerequisites].sort(), [
+    jobs['console-browser'].name,
+    ...rows.map(row => suites.name.replace('${{ matrix.suite }}', row.suite)),
+  ].sort());
+  const step = suites.steps.find(item => item.run?.includes('pnpm test:ci'));
+  assert.equal(step.env.SHARD, '${{ matrix.shard }}');
+  assert.equal(step.env.OMNITRON_TEST_GATEWAY_LUA, "${{ matrix.suite != 'packages' && 'true' || 'false' }}");
+  assert.match(step.run, /vitest list --filesOnly --json/);
+  assert.match(step.run, /--shard=\$SHARD/);
+  assert.doesNotMatch(step.run, /--exclude|--passWithNoTests/);
+});
+
+const commit = 'a'.repeat(40);
+const gateway = 'application-2/gateway-lua-linux.sha';
+const pipeline = 'application-3/pipeline-proof.json';
+const msgpack = 'packages/msgpack-proof.json';
+const receipt = profile => ({ schemaVersion: 1, sourceCommit: commit, profile, verdict: 'matched' });
+const files = ['test/unit/example.test.ts', 'test/integration/gateway-lua-linux.test.ts',
+  'test/integration/pipeline-admission-model.test.ts', 'webapp/src/example.test.tsx'];
+
+// Exercise the exact gate used after the CI artifacts have been downloaded.
+async function verifyParts(t, overrides = {}) {
+  const step = aggregate.steps.find(item => item.name === 'Verify full application coverage and Linux receipts');
+  assert.equal(step.shell, 'bash');
+  const directory = await mkdtemp(join(tmpdir(), 'omni-suite-parts-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const parts = {
+    'application-1/expected.list': files,
+    'application-1/actual.list': [files[3], files[0]],
+    'application-2/actual.list': [files[1]],
+    'application-3/actual.list': [files[2]],
+    [gateway]: commit,
+    [pipeline]: receipt('pipeline'),
+    [msgpack]: receipt('msgpack'),
+    ...overrides,
+  };
+  for (const [name, value] of Object.entries(parts)) {
+    if (value === undefined) continue;
+    const file = join(directory, 'parts', name);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, typeof value === 'string' ? value : JSON.stringify(value));
+  }
+  const result = spawnSync('bash', ['-eo', 'pipefail'], {
+    cwd: directory, input: step.run, encoding: 'utf8', timeout: 10_000,
+    env: { PATH: process.env.PATH, RUNNER_TEMP: directory, GITHUB_SHA: commit },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  return { ...result, output: join(directory, 'omnitron-verification') };
+}
+
+test('full workspace tests preserve both receipts across shards without publishing the lists', async t => {
+  const { status, stderr, output } = await verifyParts(t);
+  assert.equal(status, 0, stderr);
+  assert.deepEqual((await readdir(output)).sort(), ['msgpack-proof.json', 'pipeline-proof.json']);
+  for (const profile of ['msgpack', 'pipeline']) {
+    assert.deepEqual(JSON.parse(await readFile(join(output, profile + '-proof.json'), 'utf8')), receipt(profile));
+  }
+});
+
+for (const [reason, overrides] of Object.entries({
+  'a missing Console file': { 'application-1/actual.list': [files[0]] },
+  'a file run in two shards': { 'application-2/actual.list': [files[1], files[0]] },
+  'an unexpected file with the same total count': { 'application-1/actual.list': [files[0], 'test/unexpected.test.ts'] },
+  'a duplicate even in the expected list': {
+    'application-1/expected.list': [...files, files[0]], 'application-3/actual.list': [files[2], files[0]],
+  },
+  'an empty shard': { 'application-2/actual.list': [], 'application-3/actual.list': [files[1], files[2]] },
+  'a missing gateway receipt': { [gateway]: undefined },
+  'a duplicated gateway receipt': { 'application-1/gateway-lua-linux.sha': commit },
+  'a stale gateway receipt': { [gateway]: 'b'.repeat(40) },
+  'a missing model receipt': { [pipeline]: undefined },
+  'a repeated model receipt': { 'application-1/pipeline-other.json': receipt('pipeline') },
+  'a stale model receipt': { [pipeline]: { ...receipt('pipeline'), sourceCommit: 'b'.repeat(40) } },
+  'the wrong profile': { [msgpack]: receipt('pipeline') },
+  'an inconclusive verdict': { [pipeline]: { ...receipt('pipeline'), verdict: 'inconclusive' } },
+  'a different receipt schema': { [msgpack]: { ...receipt('msgpack'), schemaVersion: 2 } },
+})) {
+  test('full workspace tests reject ' + reason, async t => {
+    assert.notEqual((await verifyParts(t, overrides)).status, 0);
+  });
+}
 
 async function collectionFixture(t, files, scripts = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'omni-test-collection-'));

@@ -31,7 +31,8 @@ const policy = {
     nodes: ['22.23.4', '24.10.0'],
     jobs: ['Typecheck', 'Full workspace tests', 'Workspace lint', 'Reproduce the full backend and Console', 'Standing checks'],
     // A failed prerequisite prevents the aggregate workspace job from succeeding.
-    workspacePrerequisites: ['Workspace tests (packages)', 'Workspace tests (application)', 'Console browser tests'],
+    workspacePrerequisites: ['Workspace tests (packages)', 'Workspace tests (application-1)',
+      'Workspace tests (application-2)', 'Workspace tests (application-3)', 'Console browser tests'],
     pollMs: 15_000,
     timeoutMs: 60 * 60_000,
   },

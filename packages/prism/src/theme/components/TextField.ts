@@ -39,12 +39,13 @@ export const INPUT_PADDING: Record<string, Record<string, CSSObject>> = {
     medium: { paddingTop: 4, paddingBottom: 4 },
   },
   outlined: {
-    small: { paddingTop: 8, paddingBottom: 8 },
+    small: { paddingTop: '0.5rem', paddingBottom: '0.5rem' },
     medium: { paddingTop: 16, paddingBottom: 16 },
   },
   filled: {
-    small: { paddingTop: 20 },
-    medium: { paddingTop: 24 },
+    // The floating label occupies space inside a filled field.
+    small: { paddingTop: '1.25rem' },
+    medium: { paddingTop: '1.5rem' },
     smallHidden: { paddingTop: 8, paddingBottom: 8 },
     mediumHidden: { paddingTop: 16, paddingBottom: 16 },
   },
@@ -60,16 +61,16 @@ export const INPUT_PADDING: Record<string, Record<string, CSSObject>> = {
 export function getInputTypography(theme: Theme, keys: Array<'fontSize' | 'height' | 'lineHeight'>): CSSObject {
   const { fontSize, lineHeight } = INPUT_TYPOGRAPHY;
 
+  const line = theme.typography.pxToRem(lineHeight);
   const baseStyles = {
     fontSize: theme.typography.pxToRem(fontSize.base),
-    height: `${lineHeight}px`,
-    lineHeight: `${lineHeight}px`,
+    height: line,
+    lineHeight: line,
   };
 
   const responsiveStyles = {
+    ...baseStyles,
     fontSize: theme.typography.pxToRem(fontSize.responsive),
-    height: `${lineHeight}px`,
-    lineHeight: `${lineHeight}px`,
   };
 
   return {
@@ -205,6 +206,7 @@ export function createInputBaseOverrides(_config: ComponentsConfig): Components<
 
 export const inputStyles = {
   root: (theme: Theme): CSSObject => ({
+    [`label + &, .${inputLabelClasses.root} + &`]: { marginTop: '1rem' },
     '&::before': {
       borderBottomColor: varAlpha(getGreyChannel(theme), 0.2),
     },
@@ -438,6 +440,10 @@ export function createInputLabelOverrides(_config: ComponentsConfig): Components
             props: (props: Record<string, unknown>) => !!props.shrink,
             style: {
               fontWeight: 600,
+              // Keep the label centred on the notch as its line box grows.
+              [`&.${inputLabelClasses.outlined}`]: {
+                transform: 'translate(14px, -0.5625rem) scale(0.75)',
+              },
               [`&.${inputLabelClasses.focused}:not(.${inputLabelClasses.error})`]: {
                 color: 'inherit',
               },

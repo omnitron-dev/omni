@@ -3,7 +3,7 @@ import type {} from '@mui/material/themeCssVarsAugmentation';
 import { createRoot } from 'react-dom/client';
 import CssBaseline from '@mui/material/CssBaseline';
 import { ComparisonScale } from '../../src/components/table/index.js';
-import { ButtonBase, PrismThemeProvider, Tab, Tabs } from '../../src/ui/index.js';
+import { Button, ButtonBase, Chip, MenuItem, PrismThemeProvider, Stack, Tab, Tabs, TextField } from '../../src/ui/index.js';
 import { createPrismTheme, iconFocusRingProps } from '../../src/theme/index.js';
 import { CompactControls } from '../../examples/compact-controls.js';
 import { PositionStrip } from '../../examples/position-strip.js';
@@ -42,9 +42,29 @@ function Scale() {
   );
 }
 
+function FormControls() {
+  return (
+    <Stack data-testid="form-controls" spacing={2} sx={{ p: 2 }}>
+      {(['small', 'medium'] as const).map(size => (
+        <Stack key={size} spacing={2} direction={{ xs: 'column', sm: 'row' }} alignItems="center">
+          {(['outlined', 'filled', 'standard'] as const).map(variant => (
+            <TextField key={variant} size={size} variant={variant} fullWidth select label="Группа" defaultValue="one">
+              <MenuItem value="one">Первая</MenuItem>
+            </TextField>
+          ))}
+          <Button size={size} sx={{ flexShrink: 0 }} variant="contained">Поиск</Button>
+          <Button size={size} sx={{ flexShrink: 0 }} variant="outlined">Сброс</Button>
+          <Chip size={size} variant="outlined" label="Фильтр" />
+        </Stack>
+      ))}
+    </Stack>
+  );
+}
+
 createRoot(document.querySelector('main')!).render(
   <PrismThemeProvider theme={createPrismTheme({ mode })} defaultMode={mode} storageManager={null}>
     <CssBaseline />
+    {query.has('form') && <FormControls />}
     <CompactControls locale={locale} />
     <ButtonBase data-testid="no-icon" {...iconFocusRingProps()}>
       Fallback

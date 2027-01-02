@@ -13,6 +13,7 @@ import type { ComponentsConfig } from '../../types/theme.js';
 
 import { chipClasses, getChipUtilityClass } from '@mui/material/Chip';
 
+import { pxToRem } from '../../utils/font.js';
 import { getDensityMultiplier } from './theme-utils.js';
 import { semanticSurfaceStyles } from '../semantic-surface.js';
 
@@ -57,9 +58,9 @@ export function multilineChipSx(theme: Theme) {
     minWidth: 0,
     maxWidth: '100%',
     height: 'auto',
-    minHeight: chipHeight.medium * density,
-    [`&.${chipClasses.sizeSmall}`]: { minHeight: chipHeight.small * density },
-    [`&.${getChipUtilityClass('sizeXSmall')}`]: { minHeight: chipHeight.xSmall },
+    minHeight: pxToRem(chipHeight.medium * density),
+    [`&.${chipClasses.sizeSmall}`]: { minHeight: pxToRem(chipHeight.small * density) },
+    [`&.${getChipUtilityClass('sizeXSmall')}`]: { minHeight: pxToRem(chipHeight.xSmall) },
     [`& > .${chipClasses.label}`]: {
       minWidth: 0,
       whiteSpace: 'normal',
@@ -181,7 +182,7 @@ const xSmallVariant = [
   {
     props: { size: 'xSmall' as const },
     style: {
-      height: chipHeight.xSmall,
+      height: pxToRem(chipHeight.xSmall),
       fontSize: '0.6875rem',
       padding: '0 6px',
     },
@@ -201,6 +202,9 @@ export function createChipOverrides(config: ComponentsConfig): Components<Theme>
       root: {
         borderRadius,
         fontWeight: 500,
+        // Compact density can be shorter than one native label line.
+        // Preserve that line and both border edges without shrinking the type.
+        minHeight: 'calc(1lh + 2px)',
         variants: [
           ...softVariants,
           ...dashedVariants,
@@ -211,34 +215,20 @@ export function createChipOverrides(config: ComponentsConfig): Components<Theme>
         ],
       },
       sizeSmall: {
-        height: chipHeight.small * densityMultiplier,
+        height: pxToRem(chipHeight.small * densityMultiplier),
       },
       sizeMedium: {
-        height: chipHeight.medium * densityMultiplier,
+        height: pxToRem(chipHeight.medium * densityMultiplier),
       },
       label: {
         fontWeight: 500,
-        // MUI v9: size-scoped label rules moved from `labelSmall`/
-        // `labelMedium` slots to nested selectors. The class names
-        // themselves still ship (and styles still apply), only the
-        // top-level `styleOverrides.labelSmall` slot was removed.
-        '&.MuiChip-labelSmall': {
-          fontSize: '0.75rem',
-          paddingLeft: 8,
-          paddingRight: 8,
-        },
-        '&.MuiChip-labelMedium': {
-          fontSize: '0.8125rem',
-          paddingLeft: 12,
-          paddingRight: 12,
-        },
       },
       icon: {
-        fontSize: 18,
+        fontSize: pxToRem(18),
         color: 'currentColor',
       },
       deleteIcon: {
-        fontSize: 18,
+        fontSize: pxToRem(18),
         opacity: 0.48,
         color: 'currentColor',
         '&:hover': {

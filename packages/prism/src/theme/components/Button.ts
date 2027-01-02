@@ -11,6 +11,7 @@ import type { ComponentsConfig } from '../../types/theme.js';
 
 import { buttonClasses } from '@mui/material/Button';
 
+import { pxToRem } from '../../utils/font.js';
 import { getDensityMultiplier } from './theme-utils.js';
 
 // =============================================================================
@@ -135,14 +136,14 @@ const dashedVariants = [
 // =============================================================================
 
 const shapes = ['circle', 'square'] as const;
-const shapeSizes: Record<string, number> = { small: 30, medium: 36, large: 42, xLarge: 52 };
+const shapeSizes = { small: 30, medium: 36, large: 42, xLarge: 52 };
 
 const shapeVariants = shapes.flatMap((shape) =>
-  Object.keys(shapeSizes).map((size) => ({
+  Object.entries(shapeSizes).map(([size, side]) => ({
     props: { shape, size: size as ButtonProps['size'] },
     style: {
-      height: shapeSizes[size],
-      minWidth: shapeSizes[size],
+      height: pxToRem(side),
+      minWidth: pxToRem(side),
       padding: 0,
       borderRadius: shape === 'circle' ? '50%' : undefined,
     },
@@ -202,8 +203,8 @@ export function createButtonOverrides(config: ComponentsConfig): Components<Them
     {
       props: { size: 'xLarge' as const },
       style: {
-        minHeight: 56,
-        fontSize: '15px',
+        minHeight: pxToRem(56),
+        fontSize: pxToRem(15),
         padding: `${10 * dm}px ${22 * dm}px`,
         lineHeight: 1.467,
       },
@@ -217,7 +218,7 @@ export function createButtonOverrides(config: ComponentsConfig): Components<Them
     styleOverrides: {
       root: {
         textTransform: 'none',
-        fontSize: '14px',
+        fontSize: pxToRem(14),
         fontWeight: 600,
         borderRadius,
         padding: `${8 * dm}px ${16 * dm}px`,
@@ -245,13 +246,13 @@ export function createButtonOverrides(config: ComponentsConfig): Components<Them
         ],
       },
       sizeLarge: {
-        fontSize: '16px',
+        fontSize: pxToRem(16),
         padding: `${10 * dm}px ${22 * dm}px`,
         lineHeight: 1.375,
       },
       sizeSmall: {
         padding: `${6 * dm}px ${10 * dm}px`,
-        fontSize: '13px',
+        fontSize: pxToRem(13),
         lineHeight: 1.286,
       },
       // outlinedSize* class slots were removed in MUI v9 in favour
@@ -264,13 +265,13 @@ export function createButtonOverrides(config: ComponentsConfig): Components<Them
       startIcon: {
         marginRight: 4,
         [`&.${buttonClasses.startIcon} > :not(style)`]: {
-          fontSize: 16,
+          fontSize: pxToRem(16),
         },
       },
       endIcon: {
         marginLeft: 4,
         [`&.${buttonClasses.endIcon} > :not(style)`]: {
-          fontSize: 16,
+          fontSize: pxToRem(16),
         },
       },
     },

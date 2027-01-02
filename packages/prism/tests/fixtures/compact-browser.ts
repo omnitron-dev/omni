@@ -59,9 +59,9 @@ export async function launchCompactBrowser() {
           <style>${fonts}</style><main></main>`,
       });
     });
-    async function open(width: number, locale: string, mode: string) {
+    async function open(width: number, locale: string, mode: string, form = false) {
       await page.setViewportSize({ width, height: 780 });
-      await page.goto(`https://compact.invalid/?mode=${mode}&locale=${locale}`);
+      await page.goto(`https://compact.invalid/?mode=${mode}&locale=${locale}${form ? '&form' : ''}`);
       await page.addScriptTag({ type: 'module', content: code });
       await page.locator(`html[data-prism-color-scheme="${mode}"] [data-testid="compact-actions"]`).waitFor();
       await page.evaluate(async () => {

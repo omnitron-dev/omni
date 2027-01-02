@@ -109,6 +109,59 @@ describe.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_COMPACT_BROW
     await test?.browser.close();
   });
 
+  it('separates labels and values and fits action text when the root font size doubles', async () => {
+    const { page, open } = test;
+    for (const width of [320, 1280]) {
+      await open(width, 'ru', width === 320 ? 'dark' : 'light', true);
+      const form = page.getByTestId('form-controls');
+      await page.addStyleTag({ content: '* { transition: none !important; }' });
+      await form.locator('.MuiInputLabel-shrink').nth(5).waitFor();
+      for (const size of [16, 32]) {
+        await page.evaluate(px => document.documentElement.style.setProperty('font-size', px + 'px', 'important'), size);
+        const measured = await form.evaluate(root => {
+          const ink = (node: Element) => {
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            return range.getBoundingClientRect();
+          };
+          const fields = [...root.querySelectorAll('.MuiInputLabel-root')].map(label => {
+            const value = label.parentElement!.querySelector('[role=combobox]')!;
+            const text = ink(value);
+            const box = value.getBoundingClientRect();
+            return {
+              gap: text.top - ink(label).bottom,
+              bottom: box.bottom - text.bottom,
+              height: box.height,
+              font: parseFloat(getComputedStyle(value).fontSize),
+            };
+          });
+          const actions = [...root.querySelectorAll('button, .MuiChip-label')].map(node => {
+            const box = (node.closest('.MuiChip-root') ?? node).getBoundingClientRect();
+            const text = ink(node);
+            return {
+              font: parseFloat(getComputedStyle(node).fontSize),
+              inset: Math.min(text.top - box.top, box.bottom - text.bottom, text.left - box.left, box.right - text.right),
+            };
+          });
+          return { fields, actions, overflow: root.scrollWidth - root.clientWidth };
+        });
+        const where = `viewport ${width}px, root ${size}px`;
+        expect(measured.overflow, where).toBe(0);
+        expect(measured.fields).toHaveLength(6);
+        for (const field of measured.fields) {
+          expect(field.font, where).toBe((width === 320 ? 16 : 15) * size / 16);
+          expect(field.gap, where).toBeGreaterThan(0);
+          expect(field.bottom, where).toBeGreaterThanOrEqual(0);
+        }
+        if (size === 16) expect(measured.fields.map(field => field.height)).toEqual([40, 48, 28, 56, 56, 32]);
+        expect(measured.actions.map(action => action.font), where).toEqual(
+          [13, 13, 13, 14, 14, 13].map(px => px * size / 16)
+        );
+        for (const action of measured.actions) expect(action.inset, where).toBeGreaterThanOrEqual(-0.5);
+      }
+    }
+  });
+
   it('keeps the complete keyboard outline inside the first and last scrollable tabs', async () => {
     const { open, page } = test;
     for (const width of [320, 1280]) {

@@ -546,6 +546,7 @@ export function AdminDataTable<T>({
 
   const showBulkBar = hasRows && !busy && selectable && selection.size > 0 && !!bulkActions;
   const rowClick = busy ? undefined : onRowClick;
+  const intercept = busy ? blockRowAction : undefined;
 
   return (
     <StyledTableContainer sx={sx}>
@@ -666,19 +667,19 @@ export function AdminDataTable<T>({
           <TableBody
             ref={bodyRef}
             inert={busy}
-            onPointerDownCapture={busy ? blockRowAction : undefined}
-            onPointerUpCapture={busy ? blockRowAction : undefined}
-            onMouseDownCapture={busy ? blockRowAction : undefined}
-            onMouseUpCapture={busy ? blockRowAction : undefined}
-            onTouchStartCapture={busy ? blockRowAction : undefined}
-            onTouchEndCapture={busy ? blockRowAction : undefined}
-            onClickCapture={busy ? blockRowAction : undefined}
-            onDoubleClickCapture={busy ? blockRowAction : undefined}
-            onContextMenuCapture={busy ? blockRowAction : undefined}
-            onKeyDownCapture={busy ? blockRowAction : undefined}
-            onKeyUpCapture={busy ? blockRowAction : undefined}
-            onSubmitCapture={busy ? blockRowAction : undefined}
-            onChangeCapture={busy ? blockRowAction : undefined}
+            onPointerDownCapture={intercept}
+            onPointerUpCapture={intercept}
+            onMouseDownCapture={intercept}
+            onMouseUpCapture={intercept}
+            onTouchStartCapture={intercept}
+            onTouchEndCapture={intercept}
+            onClickCapture={intercept}
+            onDoubleClickCapture={intercept}
+            onContextMenuCapture={intercept}
+            onKeyDownCapture={intercept}
+            onKeyUpCapture={intercept}
+            onSubmitCapture={intercept}
+            onChangeCapture={intercept}
           >
             {showPlaceholders
               ? skeletonRows

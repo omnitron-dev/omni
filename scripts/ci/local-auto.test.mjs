@@ -465,6 +465,46 @@ test('mixed policies require full evidence on both sides and cannot change saved
   }
 });
 
+test('names a changed scoped launch approval without dispatching or printing private evidence', async () => {
+  for (const mode of ['new', 'replaced', 'removed']) {
+    const { review, previous, input, calls } = fixture({ registry: true, mixed: true });
+    if (mode !== 'new') {
+      const pin = { startReview: id('8'), digest: id('d') };
+      previous.plan.stacks[0].registrySdk.scopedReview = pin;
+      previous.acceptance.stacks[0].registrySdk.scopedReview = pin;
+      previous.digest = digest(previous.plan);
+    }
+    if (mode !== 'removed') input.plan.stacks[0].registrySdk.scopedReview = { startReview: id('8'), digest: id('f') };
+    input.digest = digest(input.plan);
+    await assert.rejects(synchronizeDevelopment(review), error => {
+      assert.match(error.message, /stopped at stacks.*demo\/dev.*scopedReview.*xec update local-sync --status/);
+      assert.doesNotMatch(error.message, /\/source|\/physical|[a-f0-9]{64}/);
+      return true;
+    });
+    assert.deepEqual(calls, [{ status: true }, {}]);
+  }
+});
+
+test('names the public stack of a changed watch without disclosing its path or issuing a restart', async () => {
+  for (const mode of ['added', 'changed', 'removed']) {
+    const { review, previous, input, calls } = fixture({ mixed: true });
+    const name = 'import/worker/mail';
+    if (mode !== 'added') {
+      previous.plan.watches.push({ name, directory: '/private/original' });
+      previous.acceptance.watches = structuredClone(previous.plan.watches);
+      previous.digest = digest(previous.plan);
+    }
+    if (mode !== 'removed') input.plan.watches.push({ name, directory: '/private/new' });
+    input.digest = digest(input.plan);
+    await assert.rejects(synchronizeDevelopment(review), error => {
+      assert.match(error.message, /stopped at watches.*second\/local.*source watch.*xec update local-sync --status/);
+      assert.doesNotMatch(error.message, /\/private|import\/worker|demo\/dev/);
+      return true;
+    });
+    assert.deepEqual(calls, [{ status: true }, {}]);
+  }
+});
+
 test('accepts a re-attested checkout and retained migration stop on the same registry installation', async () => {
   const { review, calls, input, previous } = fixture({ mixed: true, registry: true });
   const prior = previous.plan.stacks[0].registrySdk, next = input.plan.stacks[0].registrySdk;

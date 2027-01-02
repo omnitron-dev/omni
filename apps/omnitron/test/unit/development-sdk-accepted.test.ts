@@ -737,7 +737,7 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
     const start = vi.fn(), stop = vi.fn();
     const launchDigest = changedLaunch ? digest('new reviewed bootstrap') : review;
     live.infrastructureReview = launchDigest;
-    const reviewStart = vi.fn(async () => ({ protocol: 1, ...scope, digest: launchDigest,
+    const reviewStart = vi.fn(async () => ({ protocol: 1, ...scope, digest: launchDigest as string | null,
       infrastructure: 'preserve', selection: { workingTree: true } }));
     ports.service.mockResolvedValue({ listProjects: async () => [{ name: scope.project, path: checkout, registeredAt: time(0), enabledStacks: ['dev'] }],
       getStack, assertSdkMutable: vi.fn(), startStack: start, stopStack: stop,
@@ -831,12 +831,49 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       [{ registeredPath: checkout, stack: runtime, stop: live.stopOperation.id }], authority, reviewed);
     if (!changedLaunch) await gate();
     if (changedLaunch) {
-      await expect(gate()).rejects.toThrow('exact accepted');
+      await expect(gate()).rejects.toThrow(/exact accepted.*workspace\/dev.*local-sync --status/);
       await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision)).rejects.toThrow('approve the exact digest');
       await expect(inspect()).rejects.toThrow('exact accepted');
       const sample = await reviewStart();
+      const refused = (message: string) => ({ ...sample, digest: null, targets: [{ node: 'local',
+        infrastructure: { protocol: 1, mode: 'preserve', digest: null, checks: [
+          { code: 'infrastructure.preserved', state: 'pass' },
+          { code: 'infrastructure.preservation-blocked', state: 'blocked', resource: 'private-resource', message },
+        ] } }] });
+      const probe = refused('Cannot preserve: latest native probe failed.');
+      const approve = () => sdk.sdkCommand([...args, '--review', preview.digest]);
+      for (const [reason, result] of [
+        ['native-probe-failed', probe],
+        ['infrastructure.preservation-blocked', refused('Cannot preserve: latest native probe failed. private-detail')],
+        ['infrastructure-review-required', { ...sample, digest: null }],
+        ['infrastructure-review-invalid', { ...sample, digest: 'private-invalid' }],
+        ['infrastructure-review-invalid', { ...probe, stack: 'private-other' }],
+        ['infrastructure-review-unavailable', Error('private-transport')],
+      ] as const) {
+        reviewStart.mockClear();
+        if (result instanceof Error) reviewStart.mockRejectedValueOnce(result);
+        else reviewStart.mockResolvedValueOnce(result);
+        const error = await approve().catch((failure: unknown) => failure);
+        expect(error).toMatchObject({ code: reason, message: expect.stringContaining('[' + reason + ']') });
+        expect(String(error)).not.toContain('private-');
+        expect(reviewStart).toHaveBeenCalledOnce();
+      }
+      // A failed final observation cannot persist approval, repeat the
+      // measurement or send a start. An explicit fresh check can still
+      // recover the identical digest under the same owner and processes.
+      ports.runtimeFiles.mockClear();
+      reviewStart.mockClear().mockResolvedValueOnce(sample).mockResolvedValueOnce(probe);
+      await expect(approve()).rejects.toThrow(/preservation not ready.*workspace\/dev.*stack start workspace dev --dry-run/);
+      expect(reviewStart).toHaveBeenCalledTimes(2);
+      expect(ports.runtimeFiles).toHaveBeenCalledOnce();
+      expect(await proofs()).toEqual([]);
+      await sdk.sdkCommand([...args, '--check']);
+      expect(JSON.parse(String(log.mock.calls.at(-1)![0]))).toMatchObject({ state: 'reviewed', digest: preview.digest });
+      expect(await proofs()).toEqual([]);
       reviewStart.mockResolvedValueOnce(sample).mockResolvedValueOnce({ ...sample, digest: review });
-      await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision, { review: preview.digest })).rejects.toThrow('launch or infrastructure changed');
+      await expect(approve()).rejects.toThrow(/infrastructure-review-changed.*launch or infrastructure changed/);
+      expect(start).not.toHaveBeenCalled();
+      expect(stop).not.toHaveBeenCalled();
       live.infrastructureReview = review;
       await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision, { check: true })).rejects.toThrow('owner is not ready');
       live.infrastructureReview = launchDigest;
@@ -874,7 +911,7 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       await expect(inspect(runtime, { ...authority, instance: temp })).rejects.toThrow('exact accepted');
       const otherGeneration = structuredClone(runtime);
       otherGeneration.apps[1]!.generation = randomUUID();
-      await expect(inspect(otherGeneration)).rejects.toThrow('owner or serving generations');
+      await expect(inspect(otherGeneration)).rejects.toThrow(/owner or serving generations.*workspace\/dev.*Watch status.*local-sync --status/);
       ports.runtimeFiles.mockClear();
       const archives = ports.archive.mock.calls.length;
       await gate();
@@ -892,10 +929,10 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       await gate(approved);
       const parsed = ports.archive.mock.calls.length;
       await fs.writeFile(path.join(checkout, 'entry.js'), 'void 3');
-      await expect(gate()).rejects.toThrow('clean vendored checkouts');
+      await expect(gate()).rejects.toThrow(/^Expected clean vendored checkouts including lifecycle scripts at their reviewed revisions$/);
       await commit(checkout, 'changed checkout');
-      await expect(gate()).rejects.toThrow('clean vendored checkouts');
-      await expect(gate(approved)).rejects.toThrow('clean vendored checkouts');
+      for (const prior of [undefined, approved])
+        await expect(gate(prior)).rejects.toThrow(/clean vendored checkouts.*revision differs from scopedReview for workspace\/dev.*local-sync --status/);
       await git(checkout, 'checkout', '-q', '--detach', revision);
       expect(ports.archive).toHaveBeenCalledTimes(parsed);
       expect(ports.runtimeFiles).toHaveBeenCalledTimes(2);
@@ -950,7 +987,7 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       tampered.plan.epoch++;
       tampered.digest = digest(tampered.plan);
       await json(proof, tampered);
-      await expect(inspect(inherited, successorOwner)).rejects.toThrow('owner or serving generations');
+      await expect(inspect(inherited, successorOwner)).rejects.toThrow(/owner or serving generations.*workspace\/dev.*local-sync --status/);
       await expect(sdk.inspectSdk(checkout, 'dev')).rejects.toThrow('does not prove');
       await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision, { check: true })).rejects.toThrow('different scoped SDK evidence');
       await fs.writeFile(proof, bytes);

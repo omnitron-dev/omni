@@ -1165,9 +1165,19 @@ async function cleanDistributionCheckout(directory, signal) {
   return !stdout;
 }
 
-async function verifyDistributionCheckout(directory, revision, signal) {
-  if (!await cleanDistributionCheckout(directory, signal) || await checkoutRevision(directory, signal) !== revision)
-    throw Error('Expected clean vendored checkouts including lifecycle scripts at their reviewed revisions');
+function scopedSdkError(stack, reason) {
+  const label = [stack.project, stack.stack].every(name => typeof name === 'string' && /^[\w.-]{1,128}$/.test(name))
+    ? ' for ' + stack.project + '/' + stack.stack : '';
+  return Error(reason + label + '. Watch status cannot renew a scoped SDK approval. Inspect xec update local-sync --status and review the stack launch manually.');
+}
+
+async function verifyDistributionCheckout(directory, revision, signal, scopedStack) {
+  const clean = await cleanDistributionCheckout(directory, signal);
+  if (!clean || await checkoutRevision(directory, signal) !== revision) {
+    const reason = 'Expected clean vendored checkouts including lifecycle scripts at their reviewed revisions';
+    if (clean && scopedStack) throw scopedSdkError(scopedStack, reason + '. Project revision differs from scopedReview');
+    throw Error(reason);
+  }
 }
 
 // A release snapshot binds the next source tree (the verification checkout
@@ -1849,12 +1859,40 @@ function assertLaunchedStack(state, launch) {
 }
 
 const previewLaunch = Symbol('preview preserved launch');
+function preservationReason(targets) {
+  // Older owners expose a common refusal code and a fixed sentence, not
+  // typed probe evidence. Only classify it for display, never for retry.
+  const local = Array.isArray(targets) && targets.length === 1 && targets[0]?.node === 'local'
+    ? targets[0].infrastructure : undefined;
+  if (local?.protocol === 1 && local.mode === 'preserve' && local.digest === null && Array.isArray(local.checks)) {
+    const failed = local.checks.filter(check => check?.state !== 'pass');
+    if (failed.length && failed.every(check => check?.state === 'blocked' && check.code === 'infrastructure.preservation-blocked'))
+      return failed.every(check => check.message === 'Cannot preserve: latest native probe failed.')
+        ? 'native-probe-failed' : 'infrastructure.preservation-blocked';
+  }
+  return 'infrastructure-review-required';
+}
+
 async function verifyLaunchReview(service, target, digest) {
-  const current = await service.reviewStackStart(target);
+  const failure = (code, message) => {
+    const names = [target.project, target.stack].every(name => typeof name === 'string' && /^\w[\w.-]{0,127}$/.test(name));
+    const scope = names ? target.project + '/' + target.stack : 'this stack';
+    const args = names ? target.project + ' ' + target.stack : 'PROJECT STACK';
+    return Object.assign(Error('[' + code + '] ' + message + ' for ' + scope +
+      '. Inspect stack start ' + args + ' --dry-run --working-tree --infrastructure preserve.'), { code });
+  };
+  let current;
+  try { current = await service.reviewStackStart(target); }
+  catch { throw failure('infrastructure-review-unavailable', 'No confirmed working-tree review'); }
   if (current?.protocol !== 1 || current.project !== target.project || current.stack !== target.stack ||
-      current.infrastructure !== 'preserve' || !isDeepStrictEqual(current.selection, { workingTree: true }) ||
-      !/^[a-f0-9]{64}$/.test(current.digest ?? '') || digest !== previewLaunch && current.digest !== digest)
-    throw Error('The reviewed working-tree launch or infrastructure changed for ' + target.project + '/' + target.stack + '; inspect stack start --dry-run');
+      current.infrastructure !== 'preserve' || !isDeepStrictEqual(current.selection, { workingTree: true }))
+    throw failure('infrastructure-review-invalid', 'Unconfirmed working-tree selection');
+  if (current.digest === null)
+    throw failure(preservationReason(current.targets), 'Infrastructure preservation not ready');
+  if (typeof current.digest !== 'string' || !/^[a-f0-9]{64}$/.test(current.digest))
+    throw failure('infrastructure-review-invalid', 'Invalid working-tree review digest');
+  if (digest !== previewLaunch && current.digest !== digest)
+    throw failure('infrastructure-review-changed', 'The reviewed working-tree launch or infrastructure changed');
   return current.digest;
 }
 
@@ -2410,7 +2448,7 @@ async function scopedRuntimeReview(root, owner, attempt, binding, target, startR
     target.apps.every(app => app.generation && members.get(app.handleKey)?.generation === app.generation &&
       members.get(app.handleKey).pid === app.pid);
   if (ownerId === plan.ownerId) {
-    if (!matches) throw Error('The scoped SDK owner or serving generations changed after review');
+    if (!matches) throw scopedSdkError(target, 'The scoped SDK owner or serving generations changed after review');
     return scopedReview;
   }
 
@@ -2432,7 +2470,7 @@ async function scopedRuntimeReview(root, owner, attempt, binding, target, startR
         return scopedReview;
     }
   }
-  throw Error('The scoped SDK owner or serving generations changed without an accepted local handoff');
+  throw scopedSdkError(target, 'The scoped SDK owner or serving generations changed without an accepted local handoff');
 }
 
 async function runtimeLaunchEvidence(root, attempt, live, client, previous, installed, observeRegistration, startReview, checkout) {
@@ -2602,14 +2640,16 @@ export async function preflightRuntimeRegistrySdks(reads, owner, reviewed, signa
     const { attempt } = active.record;
     // An ordinary new review may endorse a clean new revision. A scoped
     // reattestation binds a specific checkout even before the first handoff.
+    let scoped = !!pin?.scopedReview;
     if (!pin && await reviewedSourceLaunch(stack, owner, stop) !== attempt.digest) {
       const saved = await readStackReview(scopedReviewFile(root, owner.instance, attempt.target, stop));
       pin = saved?.plan?.registrySdk;
-      if (!pin) throw Error('Changed preserve launch requires an exact accepted sdk reattest review for this stack and stop');
+      if (!pin) throw scopedSdkError(stack, 'Changed preserve launch requires an exact accepted sdk reattest review for this stack and stop');
+      scoped = true;
     }
     if (pin && (pin.registeredPath !== registeredPath || pin.root !== root || !matchesRegistryAnchor(attempt, pin, stop)))
       throw Error('Registry SDK evidence changed during local review');
-    await verifyDistributionCheckout(root, pin?.revision ?? await checkoutRevision(root, signal), signal);
+    await verifyDistributionCheckout(root, pin?.revision ?? await checkoutRevision(root, signal), signal, scoped ? stack : undefined);
     await verifyDistributionCheckout(attempt.profile.source, attempt.previousRevision, signal);
   }
 }

@@ -17,9 +17,32 @@ import path from 'node:path';
 const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const digest = plan => createHash('sha256').update(JSON.stringify(plan)).digest('hex');
-const same = (a, b, field) => {
-  if (!isDeepStrictEqual(a, b)) throw Error('Automatic review stopped at ' + field + '. Review the new local-sync plan.');
+const same = (a, b, field, explain) => {
+  if (!isDeepStrictEqual(a, b)) {
+    const reason = explain?.();
+    throw Error('Automatic review stopped at ' + field + '. Review the new local-sync plan.' +
+      (reason ? ' ' + reason + '. Inspect it manually with xec update local-sync --status.' : ''));
+  }
 };
+
+// Explain a failed comparison without printing private paths, receipt values
+// or worker IDs. Public project/stack names may differ from runtime handles.
+function scopeChange(field, old, next) {
+  for (const stack of old.stacks) {
+    if (![stack.project, stack.stack].every(name => typeof name === 'string' && /^[\w.-]{1,128}$/.test(name))) continue;
+    const peer = next.stacks.find(item => item.project === stack.project && item.stack === stack.stack);
+    if (!peer) continue;
+    const label = stack.project + '/' + stack.stack;
+    if (field === 'stacks' && stack.registrySdk && peer.registrySdk &&
+        !isDeepStrictEqual(stack.registrySdk.scopedReview, peer.registrySdk.scopedReview))
+      return label + ' has a different registry SDK launch approval (scopedReview)';
+    if (field === 'watches') {
+      const handles = new Set([...stack.handles, ...peer.handles]);
+      const watches = scope => scope.watches.filter(watch => handles.has(watch?.name));
+      if (!isDeepStrictEqual(watches(old), watches(next))) return label + ' has a different source watch registration';
+    }
+  }
+}
 
 const operationId = value => typeof value === 'string' &&
   /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
@@ -125,7 +148,7 @@ export function automaticReview(previous, prepared, revision) {
       before.ownerId !== previous.acceptance.ownerId || plan.consolePublication?.containerId !== previous.acceptance.console.containerId)
     throw Error('The running installation differs from the accepted return point');
   const old = scope(previous.plan), next = scope(plan, previous.plan);
-  for (const key of Object.keys(old)) same(next[key], old[key], key);
+  for (const key of Object.keys(old)) same(next[key], old[key], key, () => scopeChange(key, old, next));
   for (const [index, stack] of plan.stacks.entries()) {
     const prior = previous.plan.stacks[index].registrySdk;
     if (prior) same(prior.revision.length, stack.registrySdk.revision.length, 'registry SDK Git object format');

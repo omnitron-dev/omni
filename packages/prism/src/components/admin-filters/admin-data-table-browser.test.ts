@@ -25,12 +25,27 @@ async function checkCellFocus(page: Page, read: (state: string) => Promise<void>
   await page.setViewportSize({ width: 320, height: 640 });
   await read('actions');
   const field = page.getByRole('textbox', { name: 'Next field' });
+  const pause = region.getByRole('button', { name: 'Pause' });
   for (const dir of ['ltr', 'rtl']) {
     await page.evaluate(value => { document.documentElement.dir = value; }, dir);
-    for (const width of [253, 246, 188]) {
-      await region.evaluate((node, value) => { node.style.setProperty('--item-width', value + 'px'); }, width);
+    for (const visible of [1, 8, 'button'] as const) {
       await region.focus();
       await reset();
+      // Column metrics depend on the font and direction. A fully hidden
+      // button would be scrolled into view by Chrome itself.
+      const difference = await pause.evaluate((node, pixels) => {
+        const viewport = node.closest<HTMLElement>('[role="region"]')!;
+        const left = viewport.getBoundingClientRect().left + viewport.clientLeft;
+        const overlap = () => {
+          const box = node.getBoundingClientRect();
+          return document.documentElement.dir === 'rtl' ? box.right - left : left + viewport.clientWidth - box.left;
+        };
+        viewport.style.setProperty('--item-width', '253px');
+        const expected = pixels === 'button' ? node.getBoundingClientRect().width : pixels;
+        viewport.style.setProperty('--item-width', (253 + overlap() - expected) + 'px');
+        return overlap() - expected;
+      }, visible);
+      expect(Math.abs(difference)).toBeLessThan(0.5);
       await check('Pause');
       expect(Math.sign(await offset())).toBe(dir === 'rtl' ? -1 : 1);
       await reset();
@@ -41,15 +56,16 @@ async function checkCellFocus(page: Page, read: (state: string) => Promise<void>
     // A pointer on the visible part must not shift the button under it.
     await region.focus();
     await reset();
-    const box = await region.getByRole('button', { name: 'Pause' }).boundingBox();
+    const box = await pause.boundingBox();
     await page.mouse.click(box!.x + box!.width / 2, box!.y + box!.height / 2);
+    expect(await pause.evaluate(node => document.activeElement === node)).toBe(true);
     expect(await offset()).toBe(0);
     await region.focus();
     await check('Pause');
     await read('actions-busy');
     await reset();
     await read('actions');
-    expect(await region.getByRole('button', { name: 'Pause' }).evaluate(node => node === document.activeElement)).toBe(true);
+    expect(await pause.evaluate(node => node === document.activeElement)).toBe(true);
     expect(await offset()).toBe(0);
     await read('actions-busy');
     await page.keyboard.press('Tab');
@@ -130,9 +146,10 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
       expect(await focused(checkbox)).toBe(true);
 
       if (width === 320) await checkCellFocus(page, read);
+      await page.addStyleTag({ content: 'html { font-size: 200% !important; }' });
+      if (width === 320) await checkCellFocus(page, read);
 
       // A portalled size choice cannot outlive a refresh or a change of scope.
-      await page.addStyleTag({ content: 'html { font-size: 200% !important; }' });
       await read('size');
       const before = await page.title();
       const pager = page.locator('.MuiTablePagination-root');

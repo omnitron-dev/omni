@@ -377,6 +377,16 @@ service
     await serviceInstall({ ...(options.scope ? { scope: options.scope as 'user' | 'system' } : {}), ...(options.prepare ? { prepare: true } : {}), ...(options.ownerRuntime !== undefined ? { ownerRuntime: options.ownerRuntime } : {}) });
   });
 
+service.command('publish-initial-system-plan [review]').allowExcessArguments(false)
+  .description('Check or publish the first private resident record on an empty Linux installation')
+  .option('--check', 'Verify the prepared plan and both service managers without publishing')
+  .structuredAction(async (review: string | undefined, options: { check?: boolean }) => {
+    const { publishInitialSystemPlan } = await import('../commands/service-initial-system-plan.js');
+    const { emitInfo, emitJson } = await import('../commands/output.js');
+    const result = await publishInitialSystemPlan(review, options.check);
+    if (!emitJson(result)) emitInfo(`Initial supervision record ${result.phase}. Review ${result.review}.`);
+  });
+
 service.command('publish-system-plan <previous-record> <target-record>')
   .description('As the dedicated Linux instance account, publish a checked cold supervision record and retain its predecessor')
   .option('--restore', 'Read the exact retained target record for rollback')

@@ -31,6 +31,11 @@ export interface ResidentServiceInputs extends UnitInputs {
 
 class RecoveryCheckpointPending extends Error {}
 
+export function initialServiceEnvironment(environment: NodeJS.ProcessEnv): Record<string, string> {
+  return Object.fromEntries(Object.entries(environment).filter((pair): pair is [string, string] =>
+    pair[1] !== undefined && /^(OMNITRON_|LANG$|LC_|PATH$|HOME$|TMPDIR$)/.test(pair[0])));
+}
+
 interface PreparedResidentService {
   config: ManagedRuntime;
   planDirectory: string;
@@ -127,8 +132,7 @@ async function withPreparedService<T>(inputs: ResidentServiceInputs, mode: 'prep
       // private record; transient supervisor and child IPC variables stay out.
       // An already reviewed private environment is copied exactly. Filtering it
       // again could silently discard a previously configured application secret.
-      environment: preparedEnvironment ? { ...preparedEnvironment } : Object.fromEntries(Object.entries(environment).filter((pair): pair is [string, string] =>
-        pair[1] !== undefined && /^(OMNITRON_|LANG$|LC_|PATH$|HOME$|TMPDIR$)/.test(pair[0]))),
+      environment: preparedEnvironment ? { ...preparedEnvironment } : initialServiceEnvironment(environment),
       owner: { label: OWNER_LAUNCHD_LABEL, unit: OWNER_SYSTEMD_UNIT, artifact: ownerHash },
       backend: { label: LAUNCHD_LABEL, unit: SYSTEMD_UNIT, artifact: selection.current },
     };

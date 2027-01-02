@@ -1033,6 +1033,34 @@ home. Prepare their system units as that account with
 and the private supervision record. Review the unit contents before installing
 them with administrative privileges. systemd uses the account's primary GID.
 
+For the **first** private record on an empty Linux host, use the selected
+`~/.omnitron/runtime/bin/omnitron` launcher for preparation and both commands
+below. Run all three as the same dedicated non-root account, with its normal
+login home and the same clean environment. The initialized slave must have
+`executionHost.enabled` set to true and the default `execution/` directory.
+Both roles must use the first selected bootstrap runtime (revision 1, no
+predecessor). Keep both native registrations absent throughout publication.
+The system and login user's systemd managers must both be reachable and
+report both roles missing, inactive and without pending jobs or overrides.
+An unavailable user bus stops the procedure.
+
+1. Run `omnitron --json service publish-initial-system-plan --check`.
+   Review the account, home, selector and SHA-256 values for the policy,
+   launcher, private record and both units against the prepared files.
+2. Pass the exact reviewed digest to
+   `omnitron --json service publish-initial-system-plan <review>`.
+   A `published` result confirms the private record under the installation
+   lease. The command creates the private execution directory if needed.
+   It does not install units, reload managers, enable jobs or start services.
+3. If the reply is lost, keep the prepared files and native managers
+   unchanged and use the same digest again. The command verifies the original
+   publication against its retained `runtime/initial-supervision.json`
+   intent. An incomplete intent, changed file identity or earlier registration
+   requires reconciliation. Preserve that evidence and stop on any mismatch.
+   Only after confirmation may the administrator install the two reviewed
+   units separately. Later replacements use `publish-system-plan` with both
+   predecessor and target digests.
+
 The registered SSH administrator and the resident service can have different
 Linux accounts. When root's private Omnitron configuration is an explicit link
 to the service account's private `~/.omnitron/config.json`, the controller

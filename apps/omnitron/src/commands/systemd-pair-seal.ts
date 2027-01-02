@@ -58,21 +58,28 @@ export function sealSource(plan: unknown, q: SealRequest) {
     minutes: raw.pair.stackReviews.windowMinutes };
 }
 
-export function checkSealPreview({ binding, pin, scope, source, minutes }: ReturnType<typeof sealSource>, value: unknown) {
+export function boundSealPreview({ binding, pin, scope, source, minutes }: ReturnType<typeof sealSource>, value: unknown) {
   const { revision, reports, boot } = checkedPairPreview(value, scope, [binding.request.owner, binding.request.target]);
   const stop = binding.stackReviews[0]!;
-  if (!boot || revision !== pin.revision || boot.source !== source ||
-      boot.mode !== 'preserve' || boot.savedStart === boot.currentStart)
-    throw Error('No independently confirmed mismatch for this exact retained release');
+  if (!boot || revision !== pin.revision || boot.source !== source || boot.mode !== 'preserve')
+    throw Error('Different retained release or registration');
+  const intent = reports[0].backupWindow.infrastructure.digest;
   for (const report of reports) {
     const { schemaScope, database, containers, digest: retained } = report.backupWindow.infrastructure;
     const target = report.targets[0];
     if (report.digest !== stop.digest || target.definitionSha256 !== stop.definitionSha256 ||
         target.runtime.revision !== stop.revision || report.backupWindow.minutes !== minutes ||
-        retained !== binding.infrastructureDigest || !same({ schemaScope, database, containers: [...containers].sort((a, b) =>
+        retained !== intent || !same({ schemaScope, database, containers: [...containers].sort((a, b) =>
           a.name < b.name ? -1 : a.name > b.name ? 1 : 0) }, binding.resources))
       throw Error('The original stack, selection or retained resources changed');
   }
+  return { boot, intent, names: reports[0].targets[0].containers };
+}
+
+export function checkSealPreview(source: ReturnType<typeof sealSource>, value: unknown) {
+  const { boot, intent } = boundSealPreview(source, value);
+  if (intent !== source.binding.infrastructureDigest || boot.savedStart === boot.currentStart)
+    throw Error('No independently confirmed mismatch for this exact retained release');
   return boot;
 }
 
@@ -233,7 +240,7 @@ export function sealSlot(q: SealRequest, evidence: SealEvidence,
   return result;
 }
 
-const optionsSchema = z.strictObject({
+export const systemSealOptions = z.strictObject({
   account: z.string(), instance: z.string(), state: z.string(), planReview: digest,
   request: z.string().regex(/^[a-zA-Z0-9_-]{1,4096}$/),
 });
@@ -251,10 +258,16 @@ export async function underSealLocks<T>(site: NativePairSite, work: (check: () =
   } finally { unlock(); }
 }
 
-export async function systemSealCommand(options: unknown) {
-  const { account, instance, state, planReview, request } = optionsSchema.parse(options);
-  const q = sealRequest.parse(JSON.parse(Buffer.from(request, 'base64url').toString('utf8')));
-  if (process.execPath !== deliveryRoot + '/operator-' + q.operatorRecipient + '/node' ||
+type SealBoundary = {
+  source: ReturnType<typeof sealSource>;
+  evidence: ReturnType<typeof snapshot>['evidence'];
+  input: { account: string; instance: string; state: string; project: string; stack: string; baseline: string; target: string };
+  original: { selection: unknown; verifyRoles(input: unknown): void };
+  verify(): void;
+};
+export async function withSealBoundary<T>({ account, instance, state, planReview }: z.infer<typeof systemSealOptions>,
+  q: SealRequest, operator: string, work: (boundary: SealBoundary) => Promise<T>) {
+  if (process.execPath !== deliveryRoot + '/operator-' + operator + '/node' ||
       ![instance, state].every(item => /^\/[a-zA-Z0-9._/-]+$/.test(item) && path.resolve(item) === item))
     throw Error('Use the independently verified operator and physical service paths');
   const site = { account, home: instance, state };
@@ -266,14 +279,25 @@ export async function systemSealCommand(options: unknown) {
     };
     const bytes = read();
     const source = sealSource(JSON.parse(bytes.toString('utf8')), q);
-    const { pin, binding, scope } = source;
+    const { binding, scope } = source;
     const current = () => snapshot(site, binding, q.revision, check);
     const before = current();
-    const preview = await systemPreview({ account, instance, state, ...scope,
-      baseline: binding.request.owner, target: binding.request.target },
-    { selection: before.selection, verifyRoles: status => checkSealRoles(binding, status) });
-    const boot = checkSealPreview(source, preview);
-    if (!bytes.equals(read()) || !same(before, current())) throw Error('The preparation boundary changed during verification');
-    return sealSlot(q, sealEvidence.parse({ ...pin, ...before.evidence, boot }));
+    return work({ source, evidence: before.evidence,
+      input: { account, instance, state, ...scope, baseline: binding.request.owner, target: binding.request.target },
+      original: { selection: before.selection, verifyRoles: status => checkSealRoles(binding, status) },
+      verify() {
+        if (!bytes.equals(read()) || !same(before, current())) throw Error('The preparation boundary changed during verification');
+      },
+    });
+  });
+}
+
+export async function systemSealCommand(options: unknown) {
+  const args = systemSealOptions.parse(options);
+  const q = sealRequest.parse(JSON.parse(Buffer.from(args.request, 'base64url').toString('utf8')));
+  return withSealBoundary(args, q, q.operatorRecipient, async ({ source, evidence, input, original, verify }) => {
+    const boot = checkSealPreview(source, await systemPreview(input, original));
+    verify();
+    return sealSlot(q, sealEvidence.parse({ ...source.pin, ...evidence, boot }));
   });
 }

@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { readPairPreviews, systemPreview } from '../../src/commands/systemd-preview.js';
+import { readPairPreviews, renewalWorker, systemPreview } from '../../src/commands/systemd-preview.js';
 import { checkedPairPreview, pairPreviewSource, requirePreviewBoot } from '../../src/shared/system-preview.js';
 import { previewFixture } from './systemd-preview.fixture.js';
 
@@ -164,3 +164,29 @@ it.each(['consumer', 'launch', 'source', 'container', 'scope', 'policy', 'revisi
     if (fault === 'target') obs[4] = { ...start, targets: [...start.targets, start.targets[0]] };
     await expect(readPairPreviews(request, async () => obs.shift())).rejects.toThrow();
   });
+
+it.each([false, true])('revalidates only the registered preservation in the service view (native drift %s)', async drift => {
+  const { request, scope, installed, obs, start, stack } = previewFixture();
+  const verifyRoles = vi.fn();
+  const worker = renewalWorker(request, { selection: installed.selection, verifyRoles });
+  const native = start.targets[0]!.infrastructure;
+  const renewal = { protocol: 1, scope, runtime: scope, previous: 'e'.repeat(64), current: drift ? '1'.repeat(64) : native.digest,
+    savedStart: stack.infrastructureReview, currentStart: start.digest, launch: 'renew', digest: '2'.repeat(64),
+    applied: false, containers: native.containers.map(row => ({ ...row, changed: true })) };
+  const responses = [{ roles: 1 }, ...obs, renewal, { roles: 2 }, { ...renewal, applied: true }];
+  runner.mockReset().mockImplementation(async () => ({ stdout: JSON.stringify({ ok: true, data: responses.shift() }) }));
+  if (drift) await expect(worker.inspect()).rejects.toThrow('native preservation');
+  else {
+    await expect(worker.inspect()).resolves.toMatchObject({ renewal });
+    expect(verifyRoles.mock.calls).toEqual([[{ roles: 1 }], [{ roles: 2 }]]);
+    await expect(worker.apply('--checkout-restart')).rejects.toThrow();
+    await expect(worker.apply(renewal.digest)).resolves.toEqual({ ...renewal, applied: true });
+  }
+  const commands = runner.mock.calls.map(([, argv]) => {
+    expect(argv).toEqual(expect.arrayContaining(['--uid=1001', '--gid=1002', '--property=BindPaths=/srv/state:/srv/view']));
+    return argv.slice(argv.indexOf('--json') + 1);
+  });
+  const target = ['stack', 'revalidate', 'store', 'live'];
+  expect(commands.filter(args => args.includes('revalidate'))).toEqual(drift ? [target] : [target, [...target, '--review', renewal.digest]]);
+  expect(commands.filter(args => args.includes('--review'))).toHaveLength(drift ? 0 : 1);
+});

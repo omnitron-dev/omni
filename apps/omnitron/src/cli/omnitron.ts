@@ -572,6 +572,25 @@ service.command('system-seal', { hidden: true }).allowExcessArguments(false)
     }
   });
 
+service.command('system-revalidate', { hidden: true }).allowExcessArguments(false)
+  .description('Review, renew or observe a sealed launch selection under the original instance locks')
+  .requiredOption('--account <name>', 'Registered service account')
+  .requiredOption('--instance <path>', 'Registered service instance')
+  .requiredOption('--state <path>', 'Physical instance directory')
+  .requiredOption('--plan-review <digest>', 'Original delivered plan descriptor')
+  .requiredOption('--request <encoded>', 'Single verified Fleet revalidation request')
+  .structuredAction(async options => {
+    const { systemRevalidateCommand } = await import('../commands/systemd-pair-revalidate.js');
+    const { emitError, emitInfo, emitJson } = await import('../commands/output.js');
+    try {
+      const result = await systemRevalidateCommand(options);
+      if (!emitJson(result)) emitInfo('Launch selection ' + result.phase + ' · ' + result.revalidationReview);
+    } catch {
+      emitError('Launch selection unconfirmed. Observe any pending request before taking further action.');
+      process.exitCode = 1;
+    }
+  });
+
 service.command('system-transition <operation>').allowExcessArguments(false)
   .description('Prepare, observe-prepare, apply, observe, reconcile or recover a Linux system service transition. Use review-forward, resume-forward and verify-forward for an externally replaced empty pair')
   .requiredOption('--account <name>', 'Dedicated service account')
@@ -1574,6 +1593,25 @@ rollout.command('system-seal <operation> <inboxId>').allowExcessArguments(false)
   .structuredAction(async (operation: string, inboxId: string, options) => {
     const { fleetSystemSeal } = await import('../commands/fleet-system-transition.js');
     await fleetSystemSeal(operation, inboxId, options);
+  });
+
+rollout.command('system-revalidate <operation> <inboxId>').allowExcessArguments(false)
+  .description('Review, apply once or observe a preserved stack revalidation for a sealed preparation')
+  .requiredOption('--manifest <sha256>', 'Original plan manifest')
+  .requiredOption('--recipient-review <sha256>', 'Original plan recipient')
+  .requiredOption('--revision <number>', 'Original native selection revision')
+  .requiredOption('--host-review <sha256>', 'Original host review')
+  .requiredOption('--operator-inbox <uuid>', 'Independent verified operator inbox')
+  .requiredOption('--operator-manifest <sha256>', 'Independent operator manifest')
+  .requiredOption('--operator-recipient <sha256>', 'Independent operator recipient')
+  .requiredOption('--seal-review <sha256>', 'Confirmed original seal')
+  .requiredOption('--renewal-inbox <uuid>', 'Independent revalidation operator inbox')
+  .requiredOption('--renewal-manifest <sha256>', 'Revalidation operator manifest')
+  .requiredOption('--renewal-recipient <sha256>', 'Revalidation operator recipient')
+  .option('--revalidation-review <sha256>', 'Exact approval required for apply and observe')
+  .structuredAction(async (operation: string, inboxId: string, options) => {
+    const { fleetSystemRevalidation } = await import('../commands/fleet-system-transition.js');
+    await fleetSystemRevalidation(operation, inboxId, options);
   });
 
 rollout.command('system-transition <operation> <inboxId>').allowExcessArguments(false)

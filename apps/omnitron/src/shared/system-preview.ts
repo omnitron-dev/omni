@@ -116,3 +116,44 @@ export const sealResult = z.strictObject({
   schema: z.literal(1), phase: z.enum(['reviewed', 'sealed']), evidence: sealEvidence, sealReview: digest,
 }).refine(receipt => receipt.sealReview === sealDigest(receipt.evidence));
 export type SealResult = z.infer<typeof sealResult>;
+
+// A renewal uses the immutable original seal and an independently admitted
+// operator. The caller never selects a stack or submits a native start digest.
+const renewalOperator = z.strictObject({ renewalInbox: z.uuidv4(), renewalManifest: digest, renewalRecipient: digest });
+const distinct = (value: z.infer<typeof pin>, next: z.infer<typeof renewalOperator>) =>
+  ![value.inboxId, value.operatorInbox].includes(next.renewalInbox) &&
+  ![value.manifest, value.operatorManifest].includes(next.renewalManifest) &&
+  ![value.recipientReview, value.operatorRecipient].includes(next.renewalRecipient);
+export const revalidateRequest = pin.extend({ ...renewalOperator.shape, sealReview: digest,
+  operation: z.enum(['review', 'apply', 'observe']), revalidationReview: digest.optional(),
+}).refine(q => (q.operation === 'review') === (q.revalidationReview === undefined) &&
+  q.inboxId !== q.operatorInbox && q.manifest !== q.operatorManifest && q.recipientReview !== q.operatorRecipient && distinct(q, q));
+export type RevalidateRequest = z.infer<typeof revalidateRequest>;
+export function originalSeal(q: RevalidateRequest): SealRequest {
+  const { renewalInbox: _inbox, renewalManifest: _manifest, renewalRecipient: _operator,
+    revalidationReview: _review, ...seal } = q;
+  return sealRequest.parse({ ...seal, operation: 'observe' });
+}
+
+const scope = z.strictObject({ project: previewComponent, stack: previewComponent });
+export const preservedObservation = z.strictObject({
+  protocol: z.literal(1), scope, runtime: scope, previous: digest, current: digest, savedStart: digest, currentStart: digest,
+  launch: z.enum(['renew', 'unchanged']), digest, applied: z.boolean(),
+  containers: z.array(z.strictObject({ name: previewComponent, id: digest, changed: z.boolean() })).min(1).max(256),
+});
+export const revalidateEvidence = renewalOperator.extend({
+  seal: sealResult, renewal: preservedObservation.extend({ launch: z.literal('renew'), applied: z.literal(false) }),
+}).refine(({ seal, renewal, ...operator }) => {
+  const { boot } = seal.evidence, rows = renewal.containers;
+  return seal.phase === 'sealed' && distinct(seal.evidence, operator) && isDeepStrictEqual(renewal.scope, renewal.runtime) &&
+    renewal.previous !== renewal.current && renewal.savedStart === boot.savedStart && renewal.currentStart === boot.currentStart &&
+    rows.some(item => item.changed) && new Set(rows.map(item => item.id)).size === rows.length &&
+    new Set(rows.map(item => item.name)).size === rows.length;
+});
+export type RevalidateEvidence = z.infer<typeof revalidateEvidence>;
+export const revalidateDigest = (value: RevalidateEvidence) =>
+  evidenceHash(['system-revalidate/v1', revalidateEvidence.parse(value)]);
+export const revalidateResult = z.strictObject({
+  schema: z.literal(1), phase: z.enum(['reviewed', 'confirmed']), evidence: revalidateEvidence, revalidationReview: digest,
+}).refine(r => r.revalidationReview === revalidateDigest(r.evidence));
+export type RevalidateResult = z.infer<typeof revalidateResult>;

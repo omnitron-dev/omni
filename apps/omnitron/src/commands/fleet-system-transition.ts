@@ -6,7 +6,7 @@ import { fleetTransitionTiming, transitionTransportCode } from '../shared/fleet-
 import type { IOmnitronNodesService } from '../shared/dto/services.js';
 import { requireDaemon } from './daemon-required.js';
 import { emitError, emitInfo, emitJson } from './output.js';
-import { sealRequest } from '../shared/system-preview.js';
+import { revalidateRequest, sealRequest } from '../shared/system-preview.js';
 
 export async function fleetSystemSeal(operation: string, inboxId: string, options: { revision: string }) {
   let client: ReturnType<typeof createDaemonClient> | undefined;
@@ -25,6 +25,24 @@ export async function fleetSystemSeal(operation: string, inboxId: string, option
     if (!emitJson(response)) emitInfo('Preparation seal ' + response.phase + ' · ' + response.sealReview);
   } catch {
     emitError('Unconfirmed direct preparation seal. Inspect the original request. Never repeat preparation or seal.');
+    process.exitCode = 1;
+  } finally { await client?.disconnect(); }
+}
+
+export async function fleetSystemRevalidation(operation: string, inboxId: string, options: { revision: string }) {
+  let client: ReturnType<typeof createDaemonClient> | undefined;
+  try {
+    if (typeof options.revision !== 'string' || !/^[1-9]\d*$/.test(options.revision)) throw Error('Invalid selection revision');
+    const request = revalidateRequest.parse({ ...options, operation, inboxId, revision: Number(options.revision) });
+    const { loadRevalidation, checkedRevalidationReceipt } = await import('../services/fleet-system-seal.js');
+    const input = await loadRevalidation(request);
+    client = createDaemonClient(undefined, fleetTransitionTiming.rpc);
+    if (!(await requireDaemon(client, 'cannot revalidate the sealed preparation'))) { process.exitCode = 1; return; }
+    const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
+    const response = await checkedRevalidationReceipt(input, await nodes.revalidateSystemPreparation(request));
+    if (!emitJson(response)) emitInfo('Preserved stack revalidation ' + response.phase + ' · ' + response.revalidationReview);
+  } catch {
+    emitError('Unconfirmed system revalidation. Observe the original request after an uncertain apply. Never repeat apply.');
     process.exitCode = 1;
   } finally { await client?.disconnect(); }
 }

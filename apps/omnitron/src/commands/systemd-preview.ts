@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { z } from 'zod';
-import { checkedPairPreview, pairPreviewSource, previewComponent } from '../shared/system-preview.js';
+import { checkedPairPreview, pairPreviewSource, preservedObservation, previewComponent } from '../shared/system-preview.js';
 import { systemPairHost } from './systemd-pair.js';
 import { trustedTool, workerProperties } from './systemd-pair-transition.js';
 
@@ -73,12 +73,12 @@ async function previewBoot(scope: { project: string; stack: string }, report: Re
       rows.some(item => !retained.some(c => c.id === item.id && c.name === item.name)) ||
       !isDeepStrictEqual(await current(), { source, mode, savedStart, release }))
     throw Error('The system preview changed during rollback verification');
-  return { protocol: 1, source, mode, savedStart, currentStart: review.digest };
+  return { boot: { protocol: 1, source, mode, savedStart, currentStart: review.digest }, nativeDigest: native.digest };
 }
 
 // Both previews use the service account and the identical private mount view.
 // The unprivileged CLI never receives a review, an executable or a path from the caller.
-export async function readPairPreviews(request: unknown, read: (args: string[]) => Promise<unknown>) {
+async function collectPairPreviews(request: unknown, read: (args: string[]) => Promise<unknown>) {
   const { project, stack, baseline, target } = input.parse(request);
   if (target === baseline) throw Error('The target must differ from the current runtime');
   const selected = async () => {
@@ -97,14 +97,18 @@ export async function readPairPreviews(request: unknown, read: (args: string[]) 
   if (result.reports.some(report => report.backupWindow.infrastructure.coldStackAdmissionProtocol !== 1 ||
       report.backupWindow.infrastructure.runtimeRestartProtocol !== 1))
     throw Error('Missing cold start or restart capability');
-  const boot = await previewBoot(scope, result.reports[0], read)
+  const { boot, nativeDigest } = await previewBoot(scope, result.reports[0], read)
     .catch(() => { throw Error('Unconfirmed read-only system rollback preview'); });
   if (!isDeepStrictEqual(await selected(), first)) throw Error('The native selection changed during preview');
-  return checkedPairPreview({ ...result, boot }, scope, [baseline, target]);
+  return { preview: checkedPairPreview({ ...result, boot }, scope, [baseline, target]), nativeDigest };
 }
 
-export async function systemPreview(options: unknown, original?: { verifyRoles(input: unknown): void; selection: unknown }) {
-  const request = input.parse(options);
+export async function readPairPreviews(request: unknown, read: (args: string[]) => Promise<unknown>) {
+  return (await collectPairPreviews(request, read)).preview;
+}
+
+type Incumbent = { verifyRoles(input: unknown): void; selection: unknown };
+function serviceWorker(request: z.infer<typeof input>, original?: Incumbent) {
   const { account, instance, state, baseline, target } = request;
   const { uid, gid, group } = systemPairHost.identity(account);
   // A timed-out systemd-run client can leave a transient unit behind. Bound
@@ -114,7 +118,7 @@ export async function systemPreview(options: unknown, original?: { verifyRoles(i
   properties.push('--property=TimeoutStopSec=3s', '--property=KillMode=control-group');
   const node = trustedTool(process.execPath);
   const cli = trustedTool(fileURLToPath(new URL('../cli/omnitron.js', import.meta.url)));
-  const read = async (args: string[]) => {
+  return async (args: string[]) => {
     // 2 selector reads, 2 stack observations and 3 reviews fit the 390s Fleet bound.
     const seconds = args[0] === 'backend' ? 20 : args[1] === 'status' ? 25 : 90;
     const { stdout } = await run('/usr/bin/systemd-run', ['--system', '--no-ask-password', '--quiet', '--pipe',
@@ -123,14 +127,40 @@ export async function systemPreview(options: unknown, original?: { verifyRoles(i
     { timeout: seconds * 1000, maxBuffer: 1024 * 1024, env: { LANG: 'C', LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' } })
       .catch(() => { throw Error('Dedicated account preview failed'); });
     const result = JSON.parse(stdout);
-    if (result?.ok !== true) throw Error('Unconfirmed read-only preview');
+    if (result?.ok !== true) throw Error('Unconfirmed service result');
     if (original && args[0] === 'backend' && args[1] === 'installation' &&
         !isDeepStrictEqual(original.selection, result.data?.selection))
       throw Error('The current selector no longer matches the accepted service publication');
     return result.data;
   };
+}
+
+export async function systemPreview(options: unknown, original?: Incumbent) {
+  const request = input.parse(options);
+  const read = serviceWorker(request, original);
   if (original) original.verifyRoles(await read(['backend', 'status']));
   const preview = await readPairPreviews(request, read);
   if (original) original.verifyRoles(await read(['backend', 'status']));
   return preview;
+}
+
+// CLI arguments come from the verified original plan. Only the digest of a
+// freshly repeated, approved revalidation may reach the mutating command.
+export function renewalWorker(options: unknown, original: Incumbent) {
+  const request = input.parse(options);
+  const execute = serviceWorker(request, original);
+  const argv = ['stack', 'revalidate', request.project, request.stack];
+  return {
+    async inspect() {
+      original.verifyRoles(await execute(['backend', 'status']));
+      const { preview, nativeDigest } = await collectPairPreviews(request, execute);
+      const renewal = preservedObservation.parse(await execute(argv));
+      if (renewal.current !== nativeDigest) throw Error('The native preservation observation changed');
+      original.verifyRoles(await execute(['backend', 'status']));
+      return { preview, renewal };
+    },
+    async apply(review: string) {
+      return preservedObservation.parse(await execute([...argv, '--review', digest.parse(review)]));
+    },
+  };
 }

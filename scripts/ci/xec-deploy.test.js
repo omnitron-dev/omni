@@ -9,9 +9,11 @@ import { ReleaseCommandError } from '@xec-sh/ops/release';
 import { command as receiverCommand } from '../../.xec/commands/host-receiver-bind.js';
 import { command } from '../../.xec/commands/update.js';
 import { platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
-import { deploy, sealDeployment, supersedeDeployment } from '../../.xec/host-update/deploy.js';
+import { deploy, revalidateDeployment, sealDeployment, supersedeDeployment } from '../../.xec/host-update/deploy.js';
 import { inventory } from '../../.xec/host-update/inventory.js';
-import { originalPrepare, pairPreviewSource, sealDigest } from '../../apps/omnitron/src/shared/system-preview.ts';
+import { originalPrepare, pairPreviewSource, revalidateDigest, sealDigest } from '../../apps/omnitron/src/shared/system-preview.ts';
+
+import { fleetTransitionTiming } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
 
 const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
 const h = c => c.repeat(64);
@@ -606,10 +608,11 @@ test('deploy retains the original request until the actual host-auto confirms he
 
 const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-async function supersession(t, { changed = {}, delay = 1, relocated = false, single = false } = {}) {
+async function supersession(t, { changed = {}, delay = 1, relocated = false, single = false, operatorReview } = {}) {
   const ctx = await setup(t);
   const { p, sample, services, root } = ctx;
   if (single) {
+    if (operatorReview) p.operatorReview = operatorReview;
     p.stacks.pop();
     await ctx.save();
   }
@@ -630,7 +633,7 @@ async function supersession(t, { changed = {}, delay = 1, relocated = false, sin
   const plan = (id, time) => ({ schema: 5, rollout: id, host: sample, baseline: { commit }, candidate: { commit: p.targetCommit },
     publication: { commit: p.targetCommit, version: p.version },
     pair: { stage: { id, updatedAt: new Date(time).toISOString(), createdAt: new Date(time).toISOString() },
-      stackReviews: { resources: { containers: [{}] } } } });
+      stackReviews: { resources: { containers: [{ name: 'shared', id: h('5') }] } } } });
   const initial = plan(p.requestId, 1000), replacement = plan(randomUUID(), 1000 + delay);
   const originalPlan = services.plan;
   services.plan = async (...args) => {
@@ -683,11 +686,12 @@ async function supersession(t, { changed = {}, delay = 1, relocated = false, sin
   return { ...ctx, source, active, history, read, before, after, options, live, seen, next, saveFile: save, reconcile };
 }
 
-async function unresolvedPrepare(t) {
-  const ctx = await supersession(t, { single: true, relocated: true });
+async function unresolvedPrepare(t, operators) {
+  const ctx = await supersession(t, { single: true, relocated: true, operatorReview: operators?.[0].review });
   const { p, before, options, root } = ctx;
   const pins = { operatorInbox: randomUUID(), operatorManifest: h('0'), operatorRecipient: h('6'),
     priorReview: h('2'), priorHostReview: h('3'), priorNativeReview: h('4'), priorResidentReview: h('5') };
+  if (operators) Object.assign(pins, await bindOperator(ctx, operators[1], 'operator'));
   const file = path.join(root, 'pins.json');
   await ctx.saveFile(file, pins);
   const { inboxId, manifest, recipientReview, revision, hostReview } = before;
@@ -1462,4 +1466,227 @@ test('the same Xec command routes an existing project policy with global dry-run
   command(program, { root: ctx.root, stackAuto: (...args) => { result = args; } });
   await program.parseAsync(['--dry-run', 'update', 'deploy', ctx.file], { from: 'user' });
   assert.deepEqual(result, [ctx.file, { dryRun: true }]);
+});
+
+// Generate the same two-build receipts consumed by verifyOperatorInputs.
+function directOperator(index, vary = {}) {
+  const pretty = value => JSON.stringify(value, null, 2) + '\n';
+  const hash = text => createHash('sha256').update(text).digest('hex');
+  const build = (commit, previous, n) => ({ schema: 1, commit: commit.repeat(40), previous: previous.repeat(40),
+    platform: 'linux', arch: 'x64', node: 'v22.23.4', runtime: sha([n]), runId: n, attempt: 1, archive: sha(n), bytes: 12 });
+  const native = build(String(index), 'c', 10 + index);
+  const builds = [build('a', '0', 7), { ...build('c', 'a', 8), ...vary }];
+  const proof = pretty({ schema: 3, builds, workflow: native.commit, operator: native.commit,
+    operatorDigest: native.runtime, intent: randomUUID(), run: '50', attempt: '1',
+    applied: true, restored: true, resultSha256: h('5'), finalRevision: 5,
+    automaticReturn: { phase: 'rolled-back', stacks: 3, applications: 3, revisions: [1, 2, 3],
+      hostReview: h('1'), review: h('2'), failedGenerationSha256: h('6'), observations: 3, unhealthyMs: 30000 },
+    direct: { stacks: 3, applications: 3, revisions: [3, 4, 5], hostReview: h('3'), review: h('4') } });
+  const descriptor = { schema: 1, kind: 'system-transition-operator', activationAuthorized: false,
+    operator: native.commit, operatorDigest: native.runtime, nativeSha256: sha(native),
+    archiveSha256: native.archive, bytes: native.bytes, proofSha256: hash(proof) };
+  return { native, proof, descriptor, review: sha(descriptor) };
+}
+
+async function bindOperator(ctx, data, kind, { recipient = {}, receiverArtifact = ctx.p.receiverArtifact } = {}) {
+  const { root, p, before, saveFile } = ctx;
+  const { nodeId, sshFingerprint, endpointSha256, instance, account, state } = p;
+  const plan = kind === 'plan', operatorReview = data.review;
+  const inboxId = plan ? before.inboxId : randomUUID();
+  const site = {};
+  const review = unitReview({ p, site }, { operatorReview, ownerUnitSha256: p.ownerUnitSha256,
+    guardianUnitSha256: p.guardianUnitSha256, ...recipient });
+  const binding = { schema: 1, inboxId, receiverArtifact, operatorReview, nodeId, sshFingerprint, endpointSha256,
+    account, instance, state };
+  const raw = plan ? await fs.readFile(path.join(root, '.release-artifacts/host-delivery', inboxId + '.json'), 'utf8') :
+    JSON.stringify(binding, null, 2) + '\n';
+  const manifest = createHash('sha256').update(raw).digest('hex');
+  const operation = plan ? 'plan' : 'operator';
+  const dir = path.join(root, 'system-delivery-inputs', inboxId);
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  const request = { operation, inboxId, manifest, review };
+  const common = { ...site, inboxId, activationAuthorized: false, ...(plan && { planReview: h('8') }) };
+  const observed = { ...common, phase: operation + '-verified', operator: data.native.commit,
+    operatorDigest: data.native.runtime, ...(plan && { hostReview: before.hostReview }) };
+  await saveFile(path.join(dir, 'verified.json'), { request, observed, inbox: { ...common, phase: 'inbox-ready' } });
+  await saveFile(path.join(dir, 'attempt.json'), request);
+  await saveFile(path.join(dir, 'operator.json'), data.descriptor);
+  await saveFile(path.join(dir, 'NATIVE.json'), data.native);
+  await fs.writeFile(path.join(dir, 'system-transition-proof.json'), data.proof, { mode: 0o600 });
+  await fs.writeFile(path.join(dir, 'manifest.json'), raw, { mode: 0o600 });
+  return { [kind + 'Inbox']: inboxId, [kind + 'Manifest']: manifest, [kind + 'Recipient']: review };
+}
+
+async function sealedDeployment(t, changes = {}) {
+  const operators = [directOperator(1), directOperator(2), directOperator(changes.duplicate ? 2 : 3, changes.build)];
+  const ctx = await unresolvedPrepare(t, operators);
+  const { p, root, before, pins, options, history, saveFile, read, fault } = ctx;
+  await bindOperator(ctx, operators[0], 'plan');
+  const { review: sealReview } = await ctx.seal();
+  await ctx.seal(sealReview);
+  const seal = (await read(history)).sealed.proof;
+  const { inboxId, manifest, recipientReview, revision, hostReview } = before;
+  const dir = path.join(root, 'system-delivery-inputs', inboxId);
+  const original = { inboxId, manifest, recipientReview, revision, hostReview, operatorInbox: pins.operatorInbox,
+    operatorManifest: pins.operatorManifest, operatorRecipient: pins.operatorRecipient, sealReview };
+  await saveFile(path.join(dir, 'transition-prepare-attempt.json'), originalPrepare(before));
+  await saveFile(path.join(dir, 'transition-seal-attempt.json'), { ...original, operation: 'seal' });
+  await saveFile(path.join(dir, 'transition-seal-confirmed.json'), seal);
+  const next = await bindOperator(ctx, operators[2], 'renewal', changes);
+  const file = path.join(root, 'renewal.json');
+  await saveFile(file, { sealReview, ...next });
+  const scope = { project: 'one', stack: 'dev' };
+  const evidence = { ...next, seal, renewal: { protocol: 1, scope, runtime: scope, previous: h('1'), current: h('2'),
+    savedStart: h('0'), currentStart: h('1'), launch: 'renew', digest: h('6'), applied: false,
+    containers: [{ name: 'shared', id: h('5'), changed: true }] } };
+  const review = revalidateDigest(evidence);
+  const dispatched = [];
+  const call = async (argv, timeout) => {
+    if (argv[2] !== 'system-revalidate') return options.call(argv, timeout);
+    assert.equal(timeout, fleetTransitionTiming.client);
+    const op = argv[3];
+    assert.ok(['review', 'apply', 'observe'].includes(op));
+    assert.deepEqual(argv, ['fleet', 'rollout', 'system-revalidate', op, inboxId, '--manifest', manifest,
+      '--recipient-review', recipientReview, '--revision', String(revision), '--host-review', hostReview,
+      '--operator-inbox', pins.operatorInbox, '--operator-manifest', pins.operatorManifest,
+      '--operator-recipient', pins.operatorRecipient, '--seal-review', sealReview, '--renewal-inbox', next.renewalInbox,
+      '--renewal-manifest', next.renewalManifest, '--renewal-recipient', next.renewalRecipient,
+      ...(op === 'review' ? [] : ['--revalidation-review', review])]);
+    dispatched.push(op);
+    await fault.onCall?.(op);
+    const reply = { schema: 1, phase: op === 'review' ? 'reviewed' : 'confirmed',
+      evidence: structuredClone(evidence), revalidationReview: revalidateDigest(evidence) };
+    if (op === 'apply') {
+      await saveFile(path.join(dir, 'transition-revalidate-attempt.json'), { ...original, ...next,
+        operation: 'apply', revalidationReview: review });
+      if (fault.lost) throw Error('lost response');
+    }
+    if (op !== 'review' && !fault.unconfirmed)
+      await saveFile(path.join(dir, 'transition-revalidate-confirmed.json'), reply);
+    return fault.reply?.(op, reply) ?? reply;
+  };
+  const renew = (review, observe = false) => revalidateDeployment(p.nodeId, p.requestId, path.join(root, 'pins.json'),
+    file, { review, observe }, { ...options, call });
+  return { ...ctx, dir, sealReview, next, file, proof: evidence, review, dispatched, renew };
+}
+
+test('revalidation checks each sealed delivery and records an independently observed result without reopening prepare', async t => {
+  const ctx = await sealedDeployment(t);
+  const { renew, read, active, history, review, dispatched } = ctx;
+  const sealed = await read(history);
+  assert.equal((await renew()).review, review);
+  assert.equal((await read(active)).revalidation, undefined);
+  assert.equal((await renew(review)).phase, 'confirmed');
+  assert.deepEqual(dispatched, ['review', 'review', 'apply', 'observe']);
+  assert.deepEqual(await read(history), sealed);
+  assert.equal((await read(active)).revalidation.confirmed, review);
+  await assert.rejects(renew(review), /Observe/);
+  assert.equal((await renew(review, true)).phase, 'confirmed');
+  assert.equal(dispatched.filter(x => x === 'apply').length, 1);
+  await assert.rejects(ctx.run(), /cannot be resumed/);
+});
+
+test('lost revalidation permits only the pinned observation and blocks new deployments until confirmation', async t => {
+  const ctx = await sealedDeployment(t);
+  const { renew, active, review, dispatched, p, services, read, fault, file } = ctx;
+  const later = path.join(ctx.root, 'later.json');
+  await ctx.saveFile(later, { ...p, requestId: randomUUID() });
+  const next = () => deploy(later, { dryRun: true }, { ...services, home: ctx.root });
+  fault.lost = true;
+  await assert.rejects(renew(review), /lost response/);
+  assert.equal((await read(active)).revalidation.pending, review);
+  await assert.rejects(next(), /Observe the original revalidation/);
+  await assert.rejects(renew(), /Observe/);
+  await assert.rejects(renew(review), /Observe/);
+  await assert.rejects(renew(h('0'), true), /Observe/);
+  await assert.rejects(ctx.seal(ctx.sealReview, true));
+  fault.unconfirmed = true;
+  await assert.rejects(renew(review, true), /controller revalidation/);
+  assert.equal((await read(active)).revalidation.pending, review);
+  fault.unconfirmed = false;
+  assert.equal((await renew(review, true)).phase, 'confirmed');
+  assert.deepEqual(dispatched, ['review', 'apply', 'observe', 'observe']);
+  const receipt = path.join(path.dirname(ctx.history), 'revalidation.json');
+  const original = await read(receipt);
+  await ctx.saveFile(receipt, { ...original, revalidationReview: h('0') });
+  await assert.rejects(next());
+  await ctx.saveFile(receipt, original);
+  const allowed = await next();
+  assert.equal(allowed.nodeId, p.nodeId);
+  await ctx.saveFile(path.join(ctx.dir, 'transition-revalidate-confirmed.json'), { ...original, phase: 'reviewed' });
+  await assert.rejects(next(), /Different sealed/);
+  assert.equal((await read(file)).sealReview, ctx.sealReview);
+});
+
+test('revalidation refuses mismatched local seal, duplicate pins, different scope, replay and changed resources', async t => {
+  const ctx = await sealedDeployment(t);
+  const { renew, file, read, dir, review, proof, dispatched } = ctx;
+  const input = await read(file);
+  await ctx.saveFile(file, { ...input, sealReview: h('4') });
+  await assert.rejects(renew(), /exact seal/);
+  await fs.writeFile(file, '{"sealReview":"' + input.sealReview + '",' + JSON.stringify(input).slice(1));
+  await assert.rejects(renew());
+  await ctx.saveFile(file, { ...input, renewalInbox: ctx.pins.operatorInbox });
+  await assert.rejects(renew());
+  await ctx.saveFile(file, input);
+  const record = path.join(dir, 'transition-seal-confirmed.json');
+  const original = await read(record);
+  await ctx.saveFile(record, { ...original, phase: 'reviewed' });
+  await assert.rejects(renew(), /controller seal/);
+  await ctx.saveFile(record, original);
+  assert.equal(dispatched.length, 0);
+  await assert.rejects(renew(h('f')), /differs/);
+  proof.renewal.scope.stack = 'elsewhere';
+  await assert.rejects(renew(), /differs/);
+  proof.renewal.scope.stack = 'dev';
+  proof.renewal.containers[0].id = h('7');
+  await assert.rejects(renew(), /differs/);
+  proof.renewal.containers[0].id = h('5');
+  proof.renewal.containers[0].changed = false;
+  await assert.rejects(renew());
+  proof.renewal.containers[0].changed = true;
+  await ctx.saveFile(path.join(dir, 'transition-revalidate-attempt.json'), { operation: 'apply' });
+  await assert.rejects(renew(review), /controller revalidation/);
+  assert.ok(dispatched.every(action => action === 'review'));
+});
+
+test('revalidation independently checks native builds, receiver, enrolled recipient and operator identity', async t => {
+  for (const changes of [{ build: { runId: 28 } }, { receiverArtifact: h('b') },
+    { recipient: { machineSha256: h('4') } }, { duplicate: true }]) {
+    const ctx = await sealedDeployment(t, changes);
+    await assert.rejects(ctx.renew(ctx.review));
+    assert.deepEqual(ctx.dispatched, []);
+  }
+});
+
+test('revalidation detects raced inputs, changed replies and vanished confirmations without replay', async t => {
+  const ctx = await sealedDeployment(t);
+  const { review, renew, file, fault, dispatched, read } = ctx;
+  const raw = await read(file);
+  fault.onCall = () => ctx.saveFile(file, { ...raw, renewalRecipient: h('5') });
+  await assert.rejects(renew(review), /inputs or receipt changed/);
+  await ctx.saveFile(file, raw);
+  delete fault.onCall;
+  fault.reply = (op, result) => op === 'observe' ? { ...result, phase: 'reviewed' } : undefined;
+  await assert.rejects(renew(review), /differs/);
+  await assert.rejects(renew(review), /Observe/);
+  assert.deepEqual(dispatched, ['review', 'review', 'apply', 'observe']);
+  delete fault.reply;
+  await renew(review, true);
+  await fs.unlink(path.join(ctx.dir, 'transition-revalidate-confirmed.json'));
+  await assert.rejects(renew(review, true), /controller revalidation/);
+  assert.equal(dispatched.filter(op => op === 'apply').length, 1);
+});
+
+test('revalidate-deploy rejects global dry runs with reviews and observation without approval before any CLI call', async () => {
+  let calls = 0;
+  const run = async flags => {
+    const program = new Command().option('--dry-run').exitOverride();
+    command(program, { run: async () => { calls++; } });
+    await program.parseAsync(['node', 'xec', 'update', 'revalidate-deploy', randomUUID(), randomUUID(),
+      '--pins', 'prior.json', '--renewal', 'new.json', ...flags]);
+  };
+  await assert.rejects(run(['--dry-run', '--review', h('5')]), /one review mode/);
+  await assert.rejects(run(['--observe']), /one review mode/);
+  assert.equal(calls, 0);
 });

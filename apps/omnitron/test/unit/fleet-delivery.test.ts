@@ -11,8 +11,8 @@ import { previewFixture } from './systemd-preview.fixture.js';
 import { importDelivery, loadDelivery, sha, type DeliveryRequest } from '../../src/services/fleet-delivery-inputs.js';
 import { stageFenceRecipient } from '../../src/services/legacy-stage-fence.js';
 import { loadTransition, readTransitionJournal, runFleetTransition } from '../../src/services/fleet-system-transition.js';
-import { loadSeal, runFleetSeal } from '../../src/services/fleet-system-seal.js';
-import { originalPrepare, sealEvidence, sealRequest } from '../../src/shared/system-preview.js';
+import { loadSeal, runFleetSeal, loadRevalidation, runFleetRevalidation, checkedRevalidationReceipt } from '../../src/services/fleet-system-seal.js';
+import { originalPrepare, sealEvidence, sealRequest, revalidateDigest, revalidateEvidence, revalidateRequest } from '../../src/shared/system-preview.js';
 import { sealSlot } from '../../src/commands/systemd-pair-seal.js';
 import { supervisedApply } from '../../src/services/fleet-transition-argv.js';
 import type { FleetTransitionRequest } from '../../src/shared/dto/nodes.js';
@@ -32,10 +32,11 @@ afterEach(() => { for (const dir of temp.splice(0)) fs.rmSync(dir, { recursive: 
 const compact = (value: unknown) => Buffer.from(JSON.stringify(value));
 const pretty = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 
-async function setup(isPlan = false, direct = false, seal?: { home?: string; nodeId?: string }) {
+async function setup(isPlan = false, direct = false, seal?: { home?: string; nodeId?: string; renewal?: boolean }) {
   const home = seal?.home ?? fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'fleet-inputs-'));
   if (!seal?.home) temp.push(home);
-  const source = path.join(home, seal?.home ? 'replacement' : 'operator');
+  const writer = seal?.renewal ? 'renewal' : seal?.home ? 'replacement' : 'operator';
+  const source = path.join(home, writer);
   fs.mkdirSync(source, { mode: 0o700 });
   const write = (file: string, bytes: Buffer) => {
     fs.writeFileSync(file, bytes, { mode: 0o600 });
@@ -51,8 +52,8 @@ async function setup(isPlan = false, direct = false, seal?: { home?: string; nod
     if (seal.nodeId) Object.assign(raw.host, { nodeId: seal.nodeId });
   }
   const bytes = Buffer.from('opaque archive bytes');
-  const operator = sha(seal?.home ? 'other operator' : 'operator').slice(0, 40);
-  const operatorDigest = sha(seal?.home ? 'other runtime' : 'runtime');
+  const operator = sha(writer).slice(0, 40);
+  const operatorDigest = sha(writer + ' runtime');
   const native = compact({ schema: 1, commit: operator, previous: raw.candidate.commit, runId: 42, attempt: 1,
     node: raw.candidate.node, runtime: operatorDigest, platform: 'linux', arch: 'x64', archive: sha(bytes), bytes: bytes.length });
   const proof = pretty({ intent: randomUUID(), workflow: operator, run: '43', attempt: '2',
@@ -80,7 +81,7 @@ async function setup(isPlan = false, direct = false, seal?: { home?: string; nod
   const account = 'worker', state = '/srv/work', instance = '/srv/work';
   const binding = { schema: 1, inboxId, receiverArtifact, operatorReview, ...pin, account, state, instance,
     ...(isPlan && { planReview: sha(plan) }) };
-  const file = write(path.join(home, seal?.home ? 'replacement-binding' : 'binding'), pretty(binding));
+  const file = write(path.join(home, seal?.home ? writer + '-binding' : 'binding'), pretty(binding));
   const { manifest } = await importDelivery(file, source, options, home);
   const recipient = { schema: 1, kind: 'system-delivery-recipient', activationAuthorized: false, ...pin, operatorReview,
     machineSha256: sha('machine'), account, uid: 1001, gid: 1001, group: 'group', instance, state, anchor: '1:22',
@@ -164,7 +165,7 @@ async function sealCase() {
     return reply(receipt);
   });
   const run = (options = q) => runFleetSeal(options, authority, { ...channel, readFromNode }, home);
-  return { q, calls, attempt, faults, journal, run, initial, home, dir, channel };
+  return { q, calls, attempt, faults, journal, run, initial, home, dir, channel, authority, pin, original, next };
 }
 
 it('recovers a lost seal response by exact observation only, preserving the unconfirmed Fleet preparation', async () => {
@@ -200,6 +201,184 @@ it('refuses a changed registration, changed attempt and a late Fleet preparation
   await expect(run()).rejects.toThrow();
   expect(journal.append).not.toHaveBeenCalled();
   expect(fs.existsSync(path.join(dir, 'transition-seal-confirmed.json'))).toBe(false);
+});
+
+async function revalidationCase() {
+  const source = await sealCase();
+  const { dir, home, authority, pin, channel, original, next } = source;
+  const reviewed = await source.run();
+  const seal = await source.run({ ...source.q, operation: 'seal', sealReview: reviewed.sealReview });
+  const operator = await setup(false, true, { home, nodeId: pin.nodeId, renewal: true });
+  await operator.send();
+  const q = revalidateRequest.parse({ ...source.q, sealReview: seal.sealReview, renewalInbox: operator.request.inboxId,
+    renewalManifest: operator.request.manifest, renewalRecipient: operator.request.review });
+  const input = await loadRevalidation(q, home);
+  const evidence = revalidateEvidence.parse({ seal, renewalInbox: q.renewalInbox, renewalManifest: q.renewalManifest,
+    renewalRecipient: q.renewalRecipient, renewal: { protocol: 1, scope: input.scope, runtime: input.scope,
+      previous: sha('previous'), current: sha('current'), launch: 'renew', applied: false, digest: sha('review'),
+      savedStart: seal.evidence.boot.savedStart, currentStart: seal.evidence.boot.currentStart,
+      containers: [{ ...input.resources.containers[0], changed: true }] } });
+  const intent = path.join(dir, 'transition-revalidate-attempt.json');
+  const confirmed = path.join(dir, 'transition-revalidate-confirmed.json');
+  const sealed = path.join(dir, 'transition-seal-confirmed.json');
+  const calls: string[] = [];
+  const fault = { lost: false, target: false, scope: false, receipt: false, lease: false };
+  const readFromNode = vi.fn<RemoteDeployer['readFromNode']>(async (_, command, timeout) => {
+    const reply = (data: unknown) => ({ code: 0, stdout: JSON.stringify({ ok: true, data }), stderr: '' });
+    if (command.includes('service system-delivery inspect')) {
+      const site = [original, next, operator].find(row => command.includes(row.final.review))!;
+      return reply(site === operator && fault.target ? next.final : site.final);
+    }
+    expect(command).toContain(operator.final.cli);
+    expect(command).toContain("'service' 'system-revalidate'");
+    expect(command).toContain("'--plan-review' '" + input.delivery.b.planReview + "'");
+    const encoded = /'--request' '([a-zA-Z0-9_-]+)'$/.exec(command)![1]!;
+    const asked = revalidateRequest.parse(JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')));
+    calls.push(asked.operation);
+    expect(timeout).toBe(asked.operation === 'apply' ? 1_200_000 : 600_000);
+    if (asked.operation === 'apply') expect(fs.readFileSync(intent)).toEqual(compact(asked));
+    if (fault.lost) throw Error('Lost response');
+    if (fault.lease) channel.confirmLease.mockRejectedValueOnce(Error('Lease lost'));
+    const changed = structuredClone(evidence);
+    if (fault.scope) changed.renewal.scope = changed.renewal.runtime = { ...input.scope, stack: 'other' };
+    if (fault.receipt) changed.renewal.containers[0]!.id = sha('replacement');
+    return reply({ schema: 1, phase: asked.operation === 'review' ? 'reviewed' : 'confirmed', evidence: changed,
+      revalidationReview: revalidateDigest(changed) });
+  });
+  const run = (options = q) => runFleetRevalidation(options, authority, { ...channel, readFromNode }, home);
+  const apply = { ...q, operation: 'apply' as const, revalidationReview: revalidateDigest(evidence) };
+  const observe = { ...apply, operation: 'observe' as const };
+  return { source, q, run, apply, observe, input, fault, authority, readFromNode, calls, intent, confirmed, sealed, seal };
+}
+
+it('revalidates only a closed seal using a third verified operator, observing a lost apply without repeating it', async () => {
+  const { source, run, apply, observe, fault, calls, intent, confirmed, sealed, seal, readFromNode } = await revalidationCase();
+  const { home, initial, journal } = source;
+  const reviewed = await run();
+  expect(reviewed).toMatchObject({ phase: 'reviewed', revalidationReview: apply.revalidationReview });
+  expect(readFromNode).toHaveBeenCalledTimes(4);
+  expect(fs.existsSync(intent)).toBe(false);
+  await expect(run(observe)).rejects.toThrow();
+  const dispatch = await loadRevalidation(apply, home);
+  fault.lost = true;
+  await expect(run(apply)).rejects.toThrow('Unconfirmed system revalidation');
+  expect(fs.existsSync(confirmed)).toBe(false);
+  const expected = { ...reviewed, phase: 'confirmed' };
+  await expect(checkedRevalidationReceipt(dispatch, expected, home)).rejects.toThrow();
+  fault.lost = false;
+  await expect(run(apply)).rejects.toThrow();
+  await expect(run()).rejects.toThrow();
+  await expect(run({ ...observe, revalidationReview: sha('other') })).rejects.toThrow();
+  const result = await run(observe);
+  expect(result).toEqual(expected);
+  expect(await checkedRevalidationReceipt(dispatch, result, home)).toEqual(result);
+  expect(await run(observe)).toEqual(result);
+  expect(calls).toEqual(['review', 'apply', 'observe', 'observe']);
+  expect(journal.append).toHaveBeenCalledOnce();
+  expect(fs.readFileSync(confirmed)).toEqual(compact(result));
+  expect(fs.readFileSync(sealed)).toEqual(compact(seal));
+  expect((await readTransitionJournal(initial, home)).pending).toBe('prepare');
+  await expect(loadTransition(initial, home)).rejects.toThrow();
+});
+
+it('refuses an open seal, caller-supplied commands, stale bindings and an unverified operator before dispatch', async () => {
+  const { run, q, apply, source, readFromNode, intent, sealed, seal, fault, calls } = await revalidationCase();
+  expect(Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, NodeManagerRpcService.prototype, 'revalidateSystemPreparation').roles)
+    .toEqual(['admin']);
+  for (const change of [{ command: 'other' }, { account: 'other' }, { sealReview: sha('other') }, { renewalInbox: q.operatorInbox },
+    { renewalManifest: q.manifest }, { operation: 'apply' }, { operation: 'observe' }, { revalidationReview: sha('other') },
+    { revision: q.revision + 1 }]) await expect(run({ ...q, ...change } as typeof q)).rejects.toThrow();
+  fs.unlinkSync(sealed);
+  await expect(run(apply)).rejects.toThrow();
+  fs.writeFileSync(sealed, compact(seal), { mode: 0o600, flag: 'wx' });
+  expect(readFromNode).not.toHaveBeenCalled();
+  fault.target = true;
+  await expect(run(apply)).rejects.toThrow();
+  expect(calls).toEqual([]);
+  expect(fs.existsSync(intent)).toBe(false);
+  fault.target = false;
+  fs.writeFileSync(path.join(source.dir, 'transition-prepare-result.json'), '{}', { mode: 0o600 });
+  await expect(run(apply)).rejects.toThrow();
+  expect(fs.existsSync(intent)).toBe(false);
+});
+
+it('refuses a self-consistent response for a different stack or allocation and a lost lease after apply', async () => {
+  const { run, apply, intent, fault, confirmed, calls } = await revalidationCase();
+  fault.scope = true;
+  await expect(run()).rejects.toThrow();
+  fault.scope = false;
+  fault.receipt = true;
+  await expect(run()).rejects.toThrow();
+  fault.receipt = false;
+  fault.lease = true;
+  await expect(run(apply)).rejects.toThrow();
+  await expect(run(apply)).rejects.toThrow();
+  expect(fs.existsSync(intent)).toBe(true);
+  expect(fs.existsSync(confirmed)).toBe(false);
+  expect(calls).toEqual(['review', 'review', 'apply']);
+});
+
+it('confirms an apply only if the original local seal remains byte-identical across the audit', async () => {
+  const { run, apply, authority, sealed, seal, confirmed, intent } = await revalidationCase();
+  authority.audit.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => { fs.writeFileSync(sealed, pretty(seal)); });
+  await expect(run(apply)).rejects.toThrow();
+  expect(fs.existsSync(intent)).toBe(true);
+  expect(fs.existsSync(confirmed)).toBe(false);
+});
+
+it('binds CLI approvals to the current administrator, durable Fleet audit and retained observation', async () => {
+  const { source, q, apply, observe, calls, readFromNode, intent, confirmed } = await revalidationCase();
+  const { home, channel, original } = source;
+  local.home = home;
+  const principal = { userId: 'admin', roles: ['admin'], metadata: { sessionId: 'primary' } };
+  const validateSession = vi.fn(async () => ({ id: principal.userId, role: 'admin' }));
+  const record = vi.fn(async () => {});
+  const manager = { meshIdentity: () => 'stable', nodeToDeployTarget: async () => original.target };
+  const rpc = new NodeManagerRpcService(manager as never, { record } as never, undefined, { validateSession } as never);
+  rpc.setRemoteDeployer({ ...channel, readFromNode } as unknown as RemoteDeployer);
+  const revalidateSystemPreparation = vi.fn((request: typeof q) =>
+    runWithAuth(principal as never, () => rpc.revalidateSystemPreparation(request)));
+  const service = vi.fn(async () => ({ revalidateSystemPreparation }));
+  const disconnect = vi.fn();
+  const connect = vi.spyOn(await import('../../src/daemon/daemon-client.js'), 'createDaemonClient')
+    .mockReturnValue({ service, disconnect } as never);
+  vi.spyOn(await import('../../src/commands/daemon-required.js'), 'requireDaemon').mockResolvedValue(true);
+  const output = await import('../../src/commands/output.js');
+  const emit = vi.spyOn(output, 'emitJson').mockReturnValue(true);
+  const fail = vi.spyOn(output, 'emitError').mockReturnValue(true);
+  const { fleetSystemRevalidation } = await import('../../src/commands/fleet-system-transition.js');
+  const run = ({ inboxId, operation, revision, ...options }: typeof q) =>
+    fleetSystemRevalidation(operation, inboxId, { ...options, revision: String(revision) });
+  const saved = process.exitCode;
+  try {
+    await run(q);
+    expect(emit).toHaveBeenCalledWith(expect.objectContaining({ phase: 'reviewed', revalidationReview: apply.revalidationReview }));
+    expect(service).toHaveBeenCalledWith('OmnitronNodes');
+    expect(revalidateSystemPreparation).toHaveBeenCalledWith(q);
+    record.mockImplementationOnce(async () => { principal.metadata.sessionId = 'changed'; });
+    await run(apply);
+    expect(fail).toHaveBeenCalledOnce();
+    expect(fs.existsSync(intent)).toBe(false);
+    expect(calls).toEqual(['review']);
+    await run(apply);
+    expect(revalidateSystemPreparation).toHaveBeenLastCalledWith(apply);
+    expect(record).toHaveBeenLastCalledWith(expect.objectContaining({
+      action: 'node.system-transition.revalidate.apply', resourceId: q.inboxId, outcome: 'ok',
+      details: expect.objectContaining({ phase: 'confirmed', revalidationReview: apply.revalidationReview,
+        sealReview: q.sealReview, renewalInbox: q.renewalInbox }),
+    }), true);
+    expect(emit).toHaveBeenLastCalledWith(JSON.parse(fs.readFileSync(confirmed, 'utf8')));
+    await run(apply);
+    expect(fail).toHaveBeenCalledTimes(2);
+    expect(connect).toHaveBeenCalledTimes(3);
+    await run(observe);
+    expect(disconnect).toHaveBeenCalledTimes(4);
+    expect(calls).toEqual(['review', 'apply', 'observe']);
+    expect(emit).toHaveBeenCalledTimes(3);
+  } finally {
+    process.exitCode = saved;
+    vi.restoreAllMocks();
+  }
 });
 
 async function previewSetup(direct = true) {

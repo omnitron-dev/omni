@@ -8,7 +8,9 @@ import { checkSealHistory, checkSealPreview, checkSealRoles, sealSlot, sealSourc
 import { directPreparation, directTerminalRecord, preparationKey, requireFreshDirectPreparation,
   requireNoNativePreparation, requireUnusedDirectPreparation } from '../../src/commands/systemd-pair-session.js';
 import { nativePairDigest } from '../../src/commands/systemd-pair-driver.js';
-import { evidenceHash as hash, sealEvidence, sealRequest } from '../../src/shared/system-preview.js';
+import { evidenceHash as hash, checkedPairPreview, preservedObservation, revalidateRequest, sealEvidence, sealRequest,
+  type RevalidateRequest } from '../../src/shared/system-preview.js';
+import { revalidatePair } from '../../src/commands/systemd-pair-revalidate.js';
 import { BACKEND_ACTIVITY_COUNTERS } from '../../src/shared/dto/backend.js';
 
 function fixture() {
@@ -202,5 +204,132 @@ describe('unconfirmed direct preparation', () => {
     expect(() => sealSlot({ ...q, operation: 'seal', sealReview }, evidence, journal)).toThrow('EEXIST');
     expect(() => sealSlot({ ...q, operation: 'observe', sealReview }, evidence, journal)).toThrow();
     expect(slots.get(key)).toBe(bytes);
+  });
+});
+
+function sealedFixture() {
+  const { q, task, source, data, slots, journal, evidence } = fixture();
+  const { sealReview } = sealSlot(q, evidence, journal);
+  const seal = sealSlot({ ...q, operation: 'seal', sealReview }, evidence, journal);
+  const request = revalidateRequest.parse({ ...q, sealReview, renewalInbox: randomUUID(),
+    renewalManifest: hash(12), renewalRecipient: hash(13) });
+  const boundary = { source, evidence, verify: vi.fn() };
+  const preview = checkedPairPreview(data, source.scope);
+  const { savedStart, currentStart } = data.boot;
+  const renewal = preservedObservation.parse({ protocol: 1, scope: source.scope, runtime: source.scope,
+    previous: hash('before'), current: hash('after'), savedStart, currentStart, launch: 'renew', applied: false,
+    digest: hash(14), containers: source.binding.resources.containers.map(item => ({ ...item, changed: true })) });
+  const before = { preview, renewal };
+  const after = structuredClone(before);
+  for (const report of after.preview.reports) report.backupWindow.infrastructure.digest = hash('renewed intent');
+  after.preview.boot!.savedStart = currentStart;
+  Object.assign(after.renewal, { savedStart: currentStart, previous: renewal.current, digest: hash(15), launch: 'unchanged' });
+  after.renewal.containers[0]!.changed = false;
+  let changed = false;
+  const worker = {
+    inspect: vi.fn(async () => structuredClone(changed ? after : before)),
+    apply: vi.fn(async (digest: string) => {
+      expect(slots.size).toBe(2);
+      expect(digest).toBe(renewal.digest);
+      changed = true;
+      return { ...renewal, applied: true };
+    }),
+  };
+  const invoke = (input: RevalidateRequest) => revalidatePair(input, boundary, worker, journal);
+  const commands = async () => {
+    const reviewed = await invoke(request);
+    expect(reviewed.phase).toBe('reviewed');
+    expect(reviewed.evidence).toMatchObject({ seal, renewal });
+    expect(slots.size).toBe(1);
+    const approved = { ...request, revalidationReview: reviewed.revalidationReview };
+    return { apply: { ...approved, operation: 'apply' as const }, observe: { ...approved, operation: 'observe' as const } };
+  };
+  return { worker, request, before, after, slots, task, journal, boundary, invoke, commands };
+}
+
+describe('single preservation renewal after sealing a direct preparation', () => {
+  it('keeps the original slot closed, confirms on a new pair inspection and only observes after a lost reply', async () => {
+    const { commands, invoke, request, task, slots, worker, journal } = sealedFixture();
+    const original = Buffer.from(slots.get(preparationKey(task))!);
+    const { apply, observe } = await commands();
+    await expect(invoke(observe)).rejects.toThrow('No revalidation');
+    const result = await invoke(apply);
+    expect(result.phase).toBe('confirmed');
+    expect(worker.inspect).toHaveBeenCalledTimes(3);
+    await expect(invoke(request)).rejects.toThrow('already dispatched');
+    await expect(invoke(apply)).rejects.toThrow('already dispatched');
+    await expect(invoke(observe)).resolves.toEqual(result);
+    await expect(invoke({ ...observe, renewalRecipient: hash('different') })).rejects.toThrow();
+    expect(worker.apply).toHaveBeenCalledOnce();
+    expect(journal.append).toHaveBeenCalledTimes(4);
+    expect(slots.get(preparationKey(task))).toEqual(original);
+    expect(() => requireFreshDirectPreparation(task, journal)).toThrow();
+  });
+  it('allows a later observation after local acknowledgement but before a successful final inspection', async () => {
+    const { commands, invoke, worker } = sealedFixture();
+    const { apply, observe } = await commands();
+    worker.inspect.mockImplementationOnce(worker.inspect.getMockImplementation()!).mockRejectedValueOnce(Error('timeout'));
+    await expect(invoke(apply)).rejects.toThrow('timeout');
+    await expect(invoke(observe)).resolves.toMatchObject({ phase: 'confirmed' });
+    expect(worker.apply).toHaveBeenCalledOnce();
+  });
+  it.each(['timeout', 'inexact', 'journal'])('never infers an acknowledgement from matching state after %s', async fault => {
+    const { commands, invoke, worker, journal, slots } = sealedFixture();
+    const { apply, observe } = await commands();
+    const effect = worker.apply.getMockImplementation()!;
+    if (fault === 'journal') {
+      journal.append.mockImplementationOnce(journal.append.getMockImplementation()!).mockImplementationOnce(() => { throw Error('full'); });
+    } else worker.apply.mockImplementationOnce(async digest => {
+      const result = await effect(digest);
+      if (fault === 'timeout') throw Error('lost');
+      return { ...result, digest: hash('not applied') };
+    });
+    await expect(invoke(apply)).rejects.toThrow();
+    expect(slots.size).toBe(2);
+    await expect(invoke(observe)).rejects.toThrow('acknowledgement');
+    await expect(invoke(apply)).rejects.toThrow('already dispatched');
+    expect(worker.apply).toHaveBeenCalledOnce();
+  });
+  it.each(['seal', 'approval', 'operator', 'source', 'intent', 'nonce', 'scope', 'name', 'id', 'extra', 'state', 'applied'])(
+    'refuses %s drift before dispatch', async fault => {
+      const { commands, invoke, worker, task, slots, before: { renewal, preview }, boundary } = sealedFixture();
+      const { apply } = await commands();
+      if (fault === 'seal') slots.set(preparationKey(task), Buffer.from('{}'));
+      if (fault === 'approval') apply.revalidationReview = hash('another approval');
+      if (fault === 'operator') apply.renewalManifest = hash('new operator');
+      if (fault === 'source') preview.boot!.source = hash('generation');
+      if (fault === 'intent') preview.reports[1].backupWindow.infrastructure.digest = hash('different intent');
+      if (fault === 'nonce') renewal.digest = hash('another revalidation');
+      if (fault === 'scope') renewal.scope.stack = 'wrong';
+      if (fault === 'name') renewal.containers[0]!.name = 'unrelated';
+      if (fault === 'id') renewal.containers[0]!.id = hash('replacement');
+      if (fault === 'extra') renewal.containers.push({ name: 'extra', id: hash('extra'), changed: false });
+      if (fault === 'applied') renewal.applied = true;
+      if (fault === 'state') boundary.verify.mockImplementationOnce(() => {}).mockImplementationOnce(() => { throw Error('replacement'); });
+      await expect(invoke(apply)).rejects.toThrow();
+      expect(worker.apply).not.toHaveBeenCalled();
+      expect(slots.size).toBe(1);
+    });
+  it.each(['revision', 'aggregate', 'both intents', 'registration', 'native', 'saved', 'observed', 'ack', 'attempt'])(
+    'does not confirm a divergent %s after revalidation', async fault => {
+      const { commands, invoke, worker, slots, after: { renewal, preview } } = sealedFixture();
+      const { apply, observe } = await commands();
+      await invoke(apply);
+      if (fault === 'revision') preview.revision++;
+      if (fault === 'aggregate') preview.reports[1].backupWindow.infrastructure.digest = hash('another intent');
+      if (fault === 'both intents') for (const row of preview.reports) row.backupWindow.infrastructure.digest = hash('later');
+      if (fault === 'registration') renewal.digest = hash('different registration');
+      if (fault === 'native') renewal.current = hash('other');
+      if (fault === 'saved') preview.boot!.savedStart = hash('old');
+      if (fault === 'observed') renewal.containers[0]!.changed = true;
+      if (fault === 'ack' || fault === 'attempt') slots.set([...slots.keys()][fault === 'ack' ? 2 : 1]!, Buffer.from('{}'));
+      await expect(invoke(observe)).rejects.toThrow();
+      expect(worker.apply).toHaveBeenCalledOnce();
+    });
+  it('cannot accept commands, replacement scope, fake operators or an unreviewed apply', () => {
+    const { request } = sealedFixture();
+    for (const drift of [{ operation: 'apply' }, { operation: 'observe' }, { scope: {} }, { argv: ['stop'] },
+      { renewalRecipient: request.operatorRecipient }, { renewalInbox: request.inboxId }, { renewalManifest: request.manifest }])
+      expect(() => revalidateRequest.parse({ ...request, ...drift })).toThrow();
   });
 });

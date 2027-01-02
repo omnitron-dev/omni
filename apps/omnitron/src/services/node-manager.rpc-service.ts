@@ -589,7 +589,7 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
         | import('../shared/dto/receiver-completion.js').ReceiverCompletionRequest
         | import('../shared/dto/user-enrollment.js').UserEnrollmentRequest
         | import('../shared/dto/nodes.js').FleetUserOperatorRequest
-        | import('../shared/system-preview.js').SealRequest
+        | import('../shared/system-preview.js').SealRequest | import('../shared/system-preview.js').RevalidateRequest
         | import('../shared/dto/nodes.js').FleetUserPairPreparation
         | import('../shared/dto/nodes.js').FleetUserPairRequest | import('../shared/dto/nodes.js').FleetUserPairImport,
         phase: string, observation?: import('./fleet-receiver.js').ReceiverVacancyObservation) => {
@@ -605,6 +605,13 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
             details: { phase, review: q.receiver.review },
           }, true);
         }
+        if ('renewalInbox' in q) return audit.record({
+          action: 'node.system-transition.revalidate.' + q.operation, resourceType, resourceId: q.inboxId,
+          outcome: phase === 'unconfirmed' ? 'failed' : 'ok',
+          details: { phase, manifest: q.manifest, hostReview: q.hostReview, revision: q.revision,
+            operatorInbox: q.operatorInbox, sealReview: q.sealReview, renewalInbox: q.renewalInbox,
+            renewalManifest: q.renewalManifest, renewalRecipient: q.renewalRecipient, revalidationReview: q.revalidationReview ?? null },
+        }, true);
         if ('operatorInbox' in q) return audit.record({
           action: 'node.system-transition.seal.' + q.operation, resourceType, resourceId: q.inboxId,
           outcome: phase === 'unconfirmed' ? 'failed' : 'ok',
@@ -662,6 +669,13 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     const authority = await this.systemDeliveryAuthority('system-transition');
     const { runFleetSeal } = await import('./fleet-system-seal.js');
     return runFleetSeal(data, authority, this.deployer());
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async revalidateSystemPreparation(data: import('../shared/system-preview.js').RevalidateRequest) {
+    const authority = await this.systemDeliveryAuthority('system-transition');
+    const { runFleetRevalidation } = await import('./fleet-system-seal.js');
+    return runFleetRevalidation(data, authority, this.deployer());
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })

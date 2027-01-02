@@ -16,6 +16,7 @@ import { prepareDelivery } from '../commands/host-delivery.js';
 import { certifiedHost, digest, inventory, requireHostHealth, uuid, verifyStage } from './inventory.js';
 import { directInputs, hostPlan, receiverQualification } from './plan.js';
 import { verifyOperator } from './operator.js';
+import { renewSealedStack, checkRenewalCompletion } from './revalidation.js';
 import { historicalRelocation } from './relocation.js';
 import { checkReleaseTrees, hostAuto, interrupted } from './auto.js';
 
@@ -226,10 +227,19 @@ function sealedOwner(record) {
 
 // A timeout does not imply refusal. Only a separate operator holding the
 // platform lock can exclude a late prepare. No apply/prepare capability here.
-export async function sealDeployment(nodeId, requestId, pinsFile, { review, observe, dryRun },
-    { root, home = OMNITRON_HOME, call, signal, wait, progress }) {
+export function sealDeployment(nodeId, requestId, pinsFile, options, services) {
+  return inspectPreparation(nodeId, requestId, pinsFile, options, services);
+}
+
+export function revalidateDeployment(nodeId, requestId, pinsFile, renewalFile, options, services) {
+  if (!path.isAbsolute(renewalFile)) throw Error('Use a private renewal binding');
+  return inspectPreparation(nodeId, requestId, pinsFile, options, services, renewalFile);
+}
+
+async function inspectPreparation(nodeId, requestId, pinsFile, { review, observe, dryRun },
+    { root, home = OMNITRON_HOME, call, signal, wait, progress }, renewalFile) {
   if (!uuid(nodeId) || !uuid(requestId) || (review !== undefined && (!digest(review) || dryRun)) ||
-      (observe && review === undefined)) throw Error('Expected exact deployment identifiers and one seal mode');
+      (observe && review === undefined)) throw Error('Expected exact deployment identifiers and one review mode');
   const base = path.join(root, '.release-artifacts', 'deployment');
   const active = path.join(base, nodeId + '.json');
   const dir = path.join(base, nodeId, requestId);
@@ -237,13 +247,17 @@ export async function sealDeployment(nodeId, requestId, pinsFile, { review, obse
   const pending = path.join(dir, 'seal-intent.json');
   await deploymentDirectory(base);
   return withKernelFileLock(active + '.lock', async () => {
+    if (renewalFile) {
+      await deploymentDirectory(path.dirname(dir));
+      await deploymentDirectory(dir);
+    }
     const current = await evidence(active), saved = await evidence(history);
     const { terminal, sealed, ...log } = saved;
     const initial = { requestId, policy: log.policy };
     if (log.requestId !== requestId || log.nodeId !== nodeId || !digest(log.policy) ||
         log.phase !== 'plan-verified' || log.stageRequested !== true || log.plan?.verified !== true ||
         log.operator?.verified !== true || log.plan.review !== log.operator.review ||
-        (terminal === undefined ? sealed !== undefined || !same(current, initial) :
+        (renewalFile ? terminal !== 'sealed' : terminal === undefined ? sealed !== undefined || !same(current, initial) :
           !observe || terminal !== 'sealed' || !same(current, initial) && !same(current, sealedOwner(saved))))
       throw Error('Expected the original plan-verified request');
     const binding = await evidence(transition), pins = await evidence(pinsFile);
@@ -282,22 +296,34 @@ export async function sealDeployment(nodeId, requestId, pinsFile, { review, obse
       const [project, stack] = plan.host.stacks[0].split('/');
       const { source, release } = pairPreviewSource({ project, stack }, plan.host.apps);
       if (!release) throw Error('Missing installed release');
-      return { journal, source, units: unitPair(site) };
+      return { journal, source, units: unitPair(site), scope: { project, stack }, resources: plan.pair.stackReviews.resources.containers };
     };
     const snapshot = await check();
     const { source, units: sourceUnits, journal } = snapshot;
     const inputs = { intent: hash(log), pins: hash(pins), journal: hash(journal) };
     const requested = await evidence(pending).catch(missing);
-    if (observe ? !requested || !same(requested, { ...inputs, review }) : requested !== undefined)
-      throw Error('Observe the original preparation seal using its exact review');
-    const requireSame = async expected => {
+    const requireSame = async (expected, owner = current) => {
       signal?.throwIfAborted();
       if (!same(snapshot, await check()) || !same(binding, await evidence(transition)) ||
           !same(pins, await evidence(pinsFile)) || !same(expected, await evidence(history)) ||
-          !same(current, await evidence(active)))
+          !same(owner, await evidence(active)))
         throw Error('Deployment changed while checking prepare seal');
       signal?.throwIfAborted();
     };
+    if (renewalFile) {
+      const owner = sealedOwner(saved);
+      const proof = sealed.proof;
+      if (!same(requested, { ...inputs, review: proof.sealReview }) || !same(sealed, { ...inputs, proof }) ||
+          !same(proof.evidence, { ...proof.evidence, ...pin, ...pins, sourceUnits }) || proof.evidence.boot.source !== source)
+        throw Error('Original preparation seal or delivery changed');
+      return renewSealedStack({ owner, current, active, dir, home, renewalFile, pin, proof, snapshot,
+        operator: log.operator.inboxId, review, observe, call, signal, async guard(expected) {
+          await requireSame(saved, expected);
+          if (!same(requested, await evidence(pending))) throw Error('Preparation seal intent changed');
+        } });
+    }
+    if (observe ? !requested || !same(requested, { ...inputs, review }) : requested !== undefined)
+      throw Error('Observe the original preparation seal using its exact review');
     const inspect = async (operation, digest) => {
       const proof = sealResult.parse(await call([...argv(operation), ...(digest ? ['--seal-review', digest] : [])], 1_800_000));
       const { evidence: e } = proof;
@@ -598,9 +624,11 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
       throw Error('A deployment with a prepare seal intent cannot be resumed');
     if (current?.terminal === 'sealed') {
       if (!uuid(current.requestId)) throw Error('Invalid sealed deployment');
-      const previous = await evidence(path.join(base, nodeId, current.requestId, 'operation.json'));
-      if (previous.nodeId !== nodeId || !same(current, sealedOwner(previous)))
+      const prior = path.join(base, nodeId, current.requestId);
+      const previous = await evidence(path.join(prior, 'operation.json'));
+      if (previous.nodeId !== nodeId || !same(current, await evidence(active)))
         throw Error('Seal differs from the original deployment');
+      await checkRenewalCompletion(prior, current, sealedOwner(previous), previous.sealed.proof, services.home ?? OMNITRON_HOME);
     }
     if (log?.terminal === 'superseded' || current?.terminal === 'superseded' && current.requestId === requestId)
       throw Error('A superseded deployment cannot be resumed');

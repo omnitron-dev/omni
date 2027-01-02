@@ -879,6 +879,7 @@ export interface IOmnitronNodesService {
   previewSystemPair(data: import('./nodes.js').FleetPreviewRequest): Promise<{ revision: number; reports: unknown[] }>;
   transitionSystemPair(data: import('./nodes.js').FleetTransitionRequest): Promise<import('./nodes.js').FleetTransitionReceipt | { phase: 'pending' }>;
   sealSystemPreparation(data: import('../system-preview.js').SealRequest): Promise<import('../system-preview.js').SealResult>;
+  revalidateSystemPreparation(data: import('../system-preview.js').RevalidateRequest): Promise<import('../system-preview.js').RevalidateResult>;
   prepareUserPair(data: import('./nodes.js').FleetUserPairPreparation): Promise<{ binding: unknown; review: string }>;
   inspectUserEnrollment(data: import('./user-enrollment.js').UserEnrollmentRequest):
     Promise<import('./user-enrollment.js').UserEnrollment>;

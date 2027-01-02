@@ -50,6 +50,35 @@ Sealing preserves the historical unknown outcome. It neither renews a
 preserve policy nor starts an installation. Requalify the installed
 release and review a fresh deployment separately.
 
+## Revalidate one sealed preserve observation
+
+Use this only when the original deployment is sealed and the installed
+release, units and registrations are unchanged. Keep the original private
+seal pins and all three verified deliveries. The new operator must have a
+different digest from both previous operators and the identical two native
+builds. The receiver and the entire recipient except its operator review
+must match. The original deployment continues to be sealed.
+
+Create a private JSON file with exactly four fields. Use the original
+`sealReview` from the confirmed seal, and `renewalInbox`, `renewalManifest`
+and `renewalRecipient` from the independent operator delivery. Keep the
+original node ID, request ID, controller home and checkout.
+
+```sh
+pnpm exec xec update revalidate-deploy "$NODE_ID" "$REQUEST_ID" --pins "$PINS" --renewal "$RENEWAL" --dry-run
+pnpm exec xec update revalidate-deploy "$NODE_ID" "$REQUEST_ID" --pins "$PINS" --renewal "$RENEWAL" --review "$REVALIDATION_REVIEW"
+```
+
+Inspect the stack, changed observations and immutable container IDs in
+the first response. Use its outer `review` to approve the second command.
+The inner `evidence.renewal` always represents the original preview. Only
+the separately observed `phase: confirmed` and its durable controller receipt
+complete this operation. After interruption use the second command with
+`--observe` appended. A missing acknowledgement keeps the node blocked.
+Do not repeat apply or substitute a different operator, inbox or request.
+Review any later installation independently under a fresh deployment.
+
+
 ## Inputs
 
 Use the project checkout and the same physical development cache throughout.

@@ -1014,6 +1014,7 @@ export class RemoteDeployer {
        * master's away. See `NodeConfigInput.appEnv`.
        */
       appEnv?: Readonly<Record<string, Record<string, string>>> | undefined;
+      managedServiceGroups?: import('../config/types.js').IStackConfig['managedServiceGroups'];
       /** Explicit normalized ownership; absence never authorizes filesystem discovery. */
       migrations?: readonly MigrationRequest[];
       /** The source stack that owns these applications. */
@@ -1178,7 +1179,7 @@ export class RemoteDeployer {
         }
         let registration: NodeRegistration;
         try { registration = await this.registerNodeApps(target, project, options.apps, landed, options.appEnv, options.alertSink, options.stack,
-          owners.get(target), !!options.preservedOwner, options.confirmLease); }
+          owners.get(target), !!options.preservedOwner, options.confirmLease, options.managedServiceGroups); }
         catch (error) {
           for (const result of results.filter(r => r.node === nodeKey && r.status === 'success')) {
             result.status = error instanceof NodeRegistrationUnconfirmed ? 'unconfirmed' : 'failed';
@@ -1530,6 +1531,7 @@ export class RemoteDeployer {
     expectedOwner?: ApplicationRuntime,
     preserve = false,
     confirmLease?: () => Promise<void>,
+    managedServiceGroups?: import('../config/types.js').IStackConfig['managedServiceGroups'],
   ): Promise<NodeRegistration> {
     if (landed.length === 0) {
       this.logger.warn({ host: target.host, project }, 'No artifact reached this node — nothing to register');
@@ -1545,6 +1547,7 @@ export class RemoteDeployer {
       sourceStack,
       apps,
       artifacts: landed,
+      managedServiceGroups,
       appEnv,
       alertSink,
     });

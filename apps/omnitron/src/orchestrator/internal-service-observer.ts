@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { IAppDefinition, IEcosystemAppEntry, IStackConfig } from '../config/types.js';
 import { bindService, networkVariant } from '../infrastructure/service-binding.js';
-import type { ResolvedContainer } from '../infrastructure/types.js';
+import type { IServiceRequirement, ResolvedContainer } from '../infrastructure/types.js';
 import { pinInternalGroup, inspectPinnedInternalGroup, type InternalGroupPin } from '../infrastructure/container-runtime.js';
 import type { InstalledAppBinding, StackExecutionScope } from '../shared/dto/stack-execution.js';
 import type { RuntimeInternalGroupObservation } from '../runtime/context.js';
@@ -15,6 +15,22 @@ export interface InternalServicePlan {
   pins: InternalGroupPin[];
 }
 
+export function internalServiceRequirements(
+  app: string, declared: Readonly<Record<string, IServiceRequirement>>, overrides?: IStackConfig['serviceOverrides'],
+): NonNullable<IStackConfig['managedServiceGroups']> {
+  const required = [];
+  for (const [name, requirement] of Object.entries(declared)) {
+    const override = (app ? overrides?.[app + '/' + name] : undefined) ?? overrides?.[name];
+    if (!requirement.docker) continue;
+    const binding = bindService(requirement, override);
+    if (binding.provisioning !== 'docker') continue;
+    const variant = networkVariant(requirement.docker, binding.networkMode);
+    const network = override?.docker?.network ?? variant?.network ?? requirement.docker.network;
+    if (network && typeof network !== 'string' && network.internal === true) required.push({ app, service: name, group: network.name });
+  }
+  return required;
+}
+
 export function internalServicePlan(
   origin: StackExecutionScope,
   execution: StackExecutionScope,
@@ -22,20 +38,17 @@ export function internalServicePlan(
   declaration: IAppDefinition | undefined,
   desired: readonly ResolvedContainer[],
   overrides?: IStackConfig['serviceOverrides'],
+  allocation?: IStackConfig['managedServiceGroups'],
 ): InternalServicePlan | undefined {
-  const declared = declaration?.omnitronConfig?.infrastructure;
-  if (!declared) return undefined;
+  const declared = declaration?.omnitronConfig?.infrastructure ?? {};
+  const selected = allocation?.filter(row => row.app === app) ??
+    internalServiceRequirements(app, declared, overrides);
+  const required = new Map(selected.map(row => [row.service, row.group]));
+  if (required.size !== selected.length || selected.some(row =>
+    !Object.hasOwn(declared, row.service) || !declared[row.service]?.docker ||
+    typeof row.group !== 'string' || !/^[a-z0-9][a-z0-9_.-]{0,62}$/.test(row.group)))
+    throw Error('Invalid managed service group selection');
   const members = desired.filter(c => c.internalNetwork !== undefined);
-  const required = new Map<string, string>();
-  for (const [name, requirement] of Object.entries(declared)) {
-    const override = overrides?.[app + '/' + name] ?? overrides?.[name];
-    if (!requirement.docker) continue;
-    const binding = bindService(requirement, override);
-    if (binding.provisioning !== 'docker') continue;
-    const variant = networkVariant(requirement.docker, binding.networkMode);
-    const network = override?.docker?.network ?? variant?.network ?? requirement.docker.network;
-    if (network && typeof network !== 'string' && network.internal === true) required.set(name, network.name);
-  }
   const visible = members.filter(c => {
     const service = c.labels['omnitron.service'];
     return service && Object.hasOwn(declared, service) && declared[service] &&
@@ -46,6 +59,7 @@ export function internalServicePlan(
       throw Error('Missing owner of an explicitly required internal service');
   }
   if (!visible.length) return undefined;
+  if (visible.length !== required.size) throw Error('Unexpected member outside the selected private service group');
   const group = visible[0]!.internalNetwork!;
   const whole = members.filter(c => c.internalNetwork === group);
   if (!group || origin.project !== execution.project || whole.length !== visible.length ||

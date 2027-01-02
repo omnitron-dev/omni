@@ -243,6 +243,8 @@ export interface IStackConfig {
   capacity?: import('../shared/dto/topology.js').StackCapacity;
   /** Generated node allocation binding. Never inferred from a project basename. */
   managedOrigin?: { project: string; stack: string };
+  /** Only the service names and private groups selected by the controller for this allocation. */
+  managedServiceGroups?: ReadonlyArray<{ app: string; service: string; group: string }>;
   /** Recipient-local, verified installations. Never supplied by a handoff RPC. */
   installedHandoff?: import('./managed-handoff.js').ManagedHandoff;
   /** Who provisions infrastructure and owns its migrations. Non-owning stacks use explicit app connection settings. */

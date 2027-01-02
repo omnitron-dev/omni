@@ -728,6 +728,13 @@ Keep dependent operations disabled on failure. Repeat the observation after
 an interruption and before a new operation. A reading grants no lease or
 access to the engine. Each worker can have one request in flight.
 
+Use a common service override on the controller when deploying a group to a
+remote node. The recipient gets the selected application, service and group
+names. Its bootstrap adapter must match the owner. Every supervised process
+in this group must start successfully, even if normally optional. Replacement
+workers repeat launch admission. For delayed jobs the owner rechecks the
+group before the claim and activation phases described below.
+
 ### Bind a worker-local port
 
 In `defineSystem()`, a process or application can declare `async afterCreate(app, RootModule)` in its hooks. Omnitron calls it after `Application.create` and before startup. For a class entry, `RootModule` is the exact constructor passed to Titan, including for named exports. Use it to bind a private application port in the worker's module. Importing the same source from an independently bundled bootstrap can give you a different class with separate state.

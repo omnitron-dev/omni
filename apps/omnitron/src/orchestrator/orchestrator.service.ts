@@ -3281,6 +3281,14 @@ export class OrchestratorService extends EventEmitter {
       }) : undefined;
     const intent = deferred.length ? this.appStopIntents.get(entry.name) : undefined;
     const runtime = await this.bootstrapRuntime(bootstrapAbsPath);
+    if (entry.internalServices && (!observeInternalServices || !beforeSpawn ||
+        !fs.readFileSync(runtime).equals(fs.readFileSync(BOOTSTRAP_PROCESS_PATH))))
+      throw Error('Internal services require a verified launch with the matching bootstrap adapter');
+    const admitSpawn = beforeSpawn && observeInternalServices ? async () => {
+      await beforeSpawn();
+      // PM invokes this again for replacements, including pool workers.
+      await observeInternalServices({ signal: AbortSignal.timeout(12_000) });
+    } : beforeSpawn;
     const standby = this.standby.get(handle);
     const grants = new Map(deferred.map(p => [p.name, workerGrant()]));
     if (grants.size && (!Number.isSafeInteger(shutdownTimeout) || shutdownTimeout <= 0 || shutdownTimeout > 2_147_483_647))
@@ -3348,7 +3356,7 @@ export class OrchestratorService extends EventEmitter {
         requestTimeout: CHILD_REQUEST_TIMEOUT,
         maxQueueSize: 200,
         spawnOptions: {
-          ...(beforeSpawn && { beforeSpawn }),
+          ...(admitSpawn && { beforeSpawn: admitSpawn }),
           ...(observeInternalServices && { observeInternalServices }),
           name: `${entry.name}/${procEntry.name}`,
           version: '1.0.0',
@@ -3452,7 +3460,7 @@ export class OrchestratorService extends EventEmitter {
       const bundledModulePath = buildResult?.modulePaths.get(procEntry.name);
 
       const spawnOpts = {
-        ...(beforeSpawn && { beforeSpawn }),
+        ...(admitSpawn && { beforeSpawn: admitSpawn }),
         ...(observeInternalServices && { observeInternalServices }),
         ...(grants.has(procEntry.name) && { shutdownTimeout }),
         name: `${entry.name}/${procEntry.name}`,
@@ -3491,7 +3499,7 @@ export class OrchestratorService extends EventEmitter {
         process: runtime,
         spawnOptions: spawnOpts,
         ...(grants.has(procEntry.name) && { shutdownTimeout }),
-        critical: grants.size > 0 || (procEntry.critical ?? entry.critical ?? false),
+        critical: !!observeInternalServices || grants.size > 0 || (procEntry.critical ?? entry.critical ?? false),
       });
     }
 
@@ -3564,6 +3572,7 @@ export class OrchestratorService extends EventEmitter {
           ]);
           if (answers.some(answer => answer?.status !== 'healthy' || answer.checks?.some(probe => probe.status !== 'pass')))
             throw Error('Required application readiness not confirmed before ' + phase);
+          if (observeInternalServices) await observeInternalServices({ signal: AbortSignal.timeout(12_000) });
           for (const [process, { capability }] of grants) {
             check();
             const proxy = supervisor.getChildProxy(entry.name + '/' + process) as {

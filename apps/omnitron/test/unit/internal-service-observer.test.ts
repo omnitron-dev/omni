@@ -3,7 +3,8 @@ import type { IAppDefinition, IEcosystemAppEntry } from '../../src/config/types.
 import { internalNetworkSpec } from '../../src/infrastructure/internal-network.js';
 import type { ResolvedContainer } from '../../src/infrastructure/types.js';
 import { installedEntryRevision } from '../../src/orchestrator/installed-execution.js';
-import { internalServiceObserver, internalServicePlan } from '../../src/orchestrator/internal-service-observer.js';
+import { internalServiceObserver, internalServicePlan, internalServiceRequirements } from '../../src/orchestrator/internal-service-observer.js';
+import { renderNodeAppConfig } from '../../src/project/node-app-config.js';
 
 const origin = { project: 'sample', stack: 'test' };
 const execution = { ...origin, stack: 'deployed' };
@@ -12,17 +13,20 @@ const group = 'sandbox';
 function service(name: string, network = group): ResolvedContainer {
   const labels = { 'omnitron.project': origin.project, 'omnitron.stack': origin.stack, 'omnitron.app': app,
     'omnitron.managed': 'true', 'omnitron.service': name, 'private.setting': 'not-for-export' };
-  return { name: 'sample-test-' + name, image: 'sample:1', environment: { DATA: 'not-for-export' }, restart: 'always',
+  return { name: 'sample-test-' + name, image: 'sample:1', environment: { DATA: 'not-for-export' }, restart: 'no',
     command: ['run', 'not-for-export'], labels, ports: [], volumes: [], ...internalNetworkSpec({ name: network, internal: true }, labels) };
 }
 
+const serviceDefinition = { ports: {}, env: {}, docker: { image: 'sample:1' } };
+const selection = { docker: { network: { name: group, internal: true as const } } };
 const definition: IAppDefinition = { name: app, version: '1', processes: [],
-  omnitronConfig: { infrastructure: { writer: { ports: {}, env: {} }, queue: { ports: {}, env: {} } } } };
+  omnitronConfig: { infrastructure: { writer: serviceDefinition, queue: serviceDefinition } } };
 const consumer = { releaseId: 'approved', manifestSha256: 'a'.repeat(64), app };
 const binding = { releaseId: 'producer', manifestSha256: 'b'.repeat(64), consumer, artifactSha256: 'c'.repeat(64),
   treeSha256: 'd'.repeat(64), entrySha256: 'e'.repeat(64) };
 const reading = { group, networkId: '5'.repeat(64), containers: [] };
-const plan = (...desired: ResolvedContainer[]) => internalServicePlan(origin, execution, app, definition, desired);
+const overrides = { writer: selection, queue: selection };
+const plan = (...desired: ResolvedContainer[]) => internalServicePlan(origin, execution, app, definition, desired, overrides);
 function launch(): IEcosystemAppEntry {
   return { name: 'sample/deployed/archive', releaseRoot: '/verified', bootstrap: '/verified/entry.js',
     internalServices: plan(service('writer'), service('queue'))! };
@@ -47,16 +51,47 @@ it('rejects a missing owner before launching a process that needs internal servi
   expect(internalServicePlan(origin, execution, app, declared, [service('writer')])?.group).toBe(group);
 });
 
+it('refuses an installed group with even one member restarted outside the verified launch', () => {
+  expect(() => plan(service('writer'), { ...service('queue'), restart: 'always' })).toThrow(/restart/);
+});
+
 it('refuses siblings, partial groups and mixed destinations', async () => {
-  expect(plan(service('unrelated'))).toBeUndefined();
-  expect(() => plan(service('queue'), service('unrelated'))).toThrow(/complete/);
-  expect(() => plan(service('queue'), service('writer', 'another'))).toThrow(/complete/);
+  expect(internalServicePlan(origin, execution, app, definition, [service('unrelated')])).toBeUndefined();
+  expect(() => plan(service('queue'), service('unrelated'))).toThrow(/Missing owner/);
+  expect(() => plan(service('queue'), service('writer', 'another'))).toThrow(/Missing owner/);
+  expect(() => plan(service('queue'), service('writer'), service('unrelated'))).toThrow(/complete/);
   const other = service('writer');
   other.labels['omnitron.stack'] = 'foreign';
-  expect(() => plan(other)).toThrow(/complete/);
+  expect(() => plan(other, service('queue'))).toThrow(/complete/);
   const fence = () => () => {};
   await expect(internalServiceObserver({ ...launch(), name: 'another' }, binding, fence)).rejects.toThrow(/scope/);
   await expect(internalServiceObserver(launch(), { ...binding, consumer: { ...consumer, app: 'other' } }, fence)).rejects.toThrow(/scope/);
+});
+
+it('delivers only the selected group to a recipient that lacks the original overrides', async () => {
+  const selected = internalServiceRequirements(app, { writer: serviceDefinition, queue: serviceDefinition }, overrides);
+  const body = renderNodeAppConfig({
+    project: origin.project, sourceStack: origin.stack, artifactRoot: '/fixture',
+    apps: [{ name: app, bootstrap: 'src/bootstrap.ts' }], artifacts: [{ app, version: '1' }],
+    managedServiceGroups: [...selected.map(row => ({ ...row, extra: 'private-value' })),
+      { app: 'another', service: 'other', group: 'other' }],
+  });
+  expect(body).not.toContain('private-value');
+  const { default: config } = await import('data:text/javascript;base64,' + Buffer.from(body).toString('base64'));
+  const allocation = config.stacks.deployed.managedServiceGroups;
+  expect(allocation).toEqual([{ app, service: 'writer', group }, { app, service: 'queue', group }]);
+  const deployed = (...members: ResolvedContainer[]) =>
+    internalServicePlan(origin, execution, app, definition, members, undefined, allocation);
+  expect(deployed(service('writer'), service('queue'))).toEqual(plan(service('writer'), service('queue')));
+  expect(() => deployed()).toThrow(/Missing owner/);
+  expect(() => deployed(service('writer', 'previous'), service('queue', 'previous'))).toThrow(/Missing owner/);
+  expect(() => internalServicePlan(origin, execution, app, undefined, [], undefined, allocation)).toThrow(/Invalid/);
+});
+
+it('does not attach to a former private group after switching providers or disabling a service', () => {
+  for (const writer of [{ disabled: true }, { external: { host: 'outside', ports: {} } }, { provisioning: 'bareMetal' as const }]) {
+    expect(() => internalServicePlan(origin, execution, app, definition, [service('writer')], { writer })).toThrow(/Unexpected member/);
+  }
 });
 
 it('rechecks each request for the exact consumer and public stack, ignoring selectors from a child', async () => {

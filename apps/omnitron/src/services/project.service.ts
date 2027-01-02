@@ -55,7 +55,7 @@ import { reviewArtifactVolumeTransition, sameInfrastructureDefinition } from '..
 import type { StopPermit, StopRecipient } from '../cluster/stop-authority.js';
 import type { LeaderElection } from '../cluster/leader-election.js';
 import { inspectStackContainers, removeContainer } from '../infrastructure/container-runtime.js';
-import { internalServicePlan } from '../orchestrator/internal-service-observer.js';
+import { internalServicePlan, internalServiceRequirements } from '../orchestrator/internal-service-observer.js';
 import { HostIngressService } from '../infrastructure/host-ingress.service.js';
 import { stackExecutionKey, type StackExecutionPlan, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { publicStack } from '../project/public-stack.js';
@@ -8300,6 +8300,12 @@ export class ProjectService extends EventEmitter {
     phases.enter('reading what the applications declare');
     if (release && !release.remoteDefinitions) throw Error('Checked remote release has no admitted infrastructure definitions');
     const declaredServices = await this.collectDeclaredServices(projectName, stackConfig, ecosystemConfig, { definitions: release?.remoteDefinitions });
+    const selectedGroups = release?.remoteDefinitions
+      ? [...release.remoteDefinitions].flatMap(([app, definition]) =>
+        internalServiceRequirements(app, definition.omnitronConfig?.infrastructure ?? {}, stackConfig.serviceOverrides))
+      : [];
+    if (!release && internalServiceRequirements('', declaredServices, stackConfig.serviceOverrides).length)
+      throw Error('Private service groups require a checked remote release');
 
     // Build artifacts for apps in this stack
     const appEntries = this.resolveStackApps(stackConfig, ecosystemConfig);
@@ -8684,6 +8690,7 @@ export class ProjectService extends EventEmitter {
             const results = await this.deployer.deployToStack([target], nodeArtifacts, projectName, {
               apps: nodeApps,
               appEnv,
+              ...(selectedGroups.length && { managedServiceGroups: selectedGroups }),
               migrations: activeMigrations.filter(request => selectedNames.has(request.app)),
               stack: stackName,
               gatewayNeedsHostTcp: !preservation && needsHostGatewayRule(nodeInfra, declaredServices['gateway']),
@@ -9738,12 +9745,15 @@ export class ProjectService extends EventEmitter {
       const origin = stackConfig.managedOrigin ?? execution;
       let internalServices: IEcosystemAppEntry['internalServices'];
       const definition = appDefinitions.get(entry.name);
-      if (entry.releaseRoot && entry.bootstrap && definition?.omnitronConfig?.infrastructure) {
+      const selection = stackConfig.managedOrigin ? stackConfig.managedServiceGroups : undefined;
+      if (selection?.some(member => member.app === entry.name) && (!entry.releaseRoot || !entry.bootstrap))
+        throw Error('An internal service group requires an installed bootstrap');
+      if (entry.releaseRoot && entry.bootstrap && (definition?.omnitronConfig?.infrastructure || selection?.length)) {
         const hosted = this.hostedInfrastructure();
         const owner = this.infraManager.getInstance(origin.project, origin.stack) ??
           (hosted?.representsStack(origin) ? hosted : undefined);
         internalServices = internalServicePlan(origin, execution, entry.name, definition,
-          bindings?.definition.containers ?? owner?.getDesiredContainers() ?? [], stackConfig.serviceOverrides);
+          bindings?.definition.containers ?? owner?.getDesiredContainers() ?? [], stackConfig.serviceOverrides, selection);
         if (internalServices) assertExecutionCapabilities(this.orchestrator.getExecutionCapabilities?.(),
           { internalServiceObservation: 1 }, 'Installed internal service observation');
       }
@@ -9861,12 +9871,23 @@ export class ProjectService extends EventEmitter {
       if (!declared) continue;
 
       for (const [name, requirement] of Object.entries(declared)) {
-        const override = stackConfig.serviceOverrides?.[`${appName}/${name}`] ?? stackConfig.serviceOverrides?.[name];
+        const shared = stackConfig.serviceOverrides?.[name];
+        const scoped = stackConfig.serviceOverrides?.[`${appName}/${name}`];
+        const override = scoped ?? shared;
         // Disabled, or pointed at something that already exists: there is
         // nothing to provision, and an address reaches the application
         // through its environment instead.
         const { provisioning } = bindService(requirement as import('../infrastructure/types.js').IServiceRequirement, override);
         if (provisioning === 'disabled' || (provisioning === 'external' && !options.external)) continue;
+
+        // A remote plan has one declaration per service. The node resolves it
+        // without an app name. Check every contributor before deduplication,
+        // including the stack-wide readiness flag inherited by scoped entries.
+        if (stackConfig.type !== 'local') {
+          const selected = scoped && shared?.critical === true ? { ...scoped, critical: true } : override;
+          if (stackConfig.serviceOverrides?.[`undefined/${name}`] || !isDeepStrictEqual(selected ?? {}, shared ?? {}))
+            throw Error(`Remote service '${name}' cannot preserve the override for '${appName}/${name}'; use one shared specification or distinct service names`);
+        }
 
         if (merged[name]) {
           if (!isDeepStrictEqual(merged[name], requirement)) throw new Error(`Conflicting infrastructure declarations for ${name}; use one shared specification or distinct service names`);

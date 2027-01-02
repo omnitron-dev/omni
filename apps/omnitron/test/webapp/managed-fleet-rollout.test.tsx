@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { INodeWithStatus, KernelRollout } from '../../src/shared/dto/services.js';
@@ -133,6 +134,40 @@ it('sends the exact selected order and excludes the local controller from remote
   fireEvent.click(screen.getByRole('button', { name: 'Prepare plan' }));
   await waitFor(() => expect(rpc.planKernelRollout).toHaveBeenCalledWith({ commit, nodeIds: ['west', 'east'], requestId: expect.any(String) }));
   expect(rpc.startKernelRollout).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['planned', 'Apply reviewed plan', 'startKernelRollout'],
+  ['uncertain', 'Reconcile node status', 'reconcileKernelRollout'],
+] as const)('keeps keyboard recovery on the same rollout after %s dispatch', async (state, name, method) => {
+  const user = userEvent.setup();
+  grant('getKernelRollout', 'planKernelRollout', method);
+  rpc.getKernelRollout.mockResolvedValue({ ...report, state });
+  let fail!: (reason: Error) => void;
+  rpc[method].mockReturnValue(new Promise((_, reject) => { fail = reject; }));
+  mount('/nodes?rollout=plan-1');
+  const action = await screen.findByRole('button', { name });
+  await act(async () => { action.focus(); });
+  await user.keyboard('{Enter}');
+  const panel = screen.getByRole('region', { name: 'Managed backend updates' });
+  expect(panel.contains(document.activeElement) && !document.activeElement?.matches(':disabled')).toBe(true);
+  const heading = screen.getByRole('heading', { name: 'Managed backend updates' });
+  expect(document.activeElement === heading).toBe(true);
+  expect(heading.tabIndex).toBe(-1);
+  await user.keyboard('{Enter}');
+  await act(async () => { fail(Error('Reply lost')); });
+  await screen.findByText(/Reply lost/);
+  expect(document.activeElement === heading).toBe(true);
+  await user.tab();
+  const check = screen.getByRole('button', { name: 'Check status' });
+  expect(document.activeElement === check).toBe(true);
+  rpc.getKernelRollout.mockResolvedValue({ ...report, state: 'failed', reason: 'Previous runtime restored' });
+  await user.keyboard('{Enter}');
+  await screen.findByText('Previous runtime restored');
+  expect(document.activeElement === check).toBe(true);
+  expect(rpc.getKernelRollout.mock.calls.every(([scope]) => scope.id === report.id)).toBe(true);
+  expect(rpc[method].mock.calls).toEqual([[{ id: report.id }]]);
+  expect(rpc.planKernelRollout).not.toHaveBeenCalled();
 });
 
 it('reads the receipt after a start timeout and does not re-send the operation', async () => {

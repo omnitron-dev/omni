@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { Alert, Autocomplete, Box, Button, Card, CardContent, Checkbox, Chip, Dialog, DialogActions, DialogContent,
   DialogTitle, FormControlLabel, LinearProgress, Stack, TextField, Typography } from '@mui/material';
 import type { INodeWithStatus, KernelRollout, KernelRolloutTarget } from '@omnitron-dev/omnitron/dto/services';
+import { multilineChipSx } from '@omnitron-dev/prism/ui';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { daemon, nodes as nodesRpc } from 'src/netron/client';
 import { useAccess } from 'src/auth/access';
@@ -58,7 +59,7 @@ function RolloutReceipt({ receipt, waiting }: { receipt: KernelRollout; waiting:
           from={Date.parse(receipt.createdAt)} until={complete(receipt.state) ? Date.parse(receipt.updatedAt) : undefined} />
       </Stack>
       <Stack direction="row" useFlexGap spacing={1} sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
-        <Chip size="small" color={tone[receipt.state]} label={waiting ? `Last report · ${receipt.state}` : receipt.state} />
+        <Chip size="small" color={tone[receipt.state]} sx={multilineChipSx} label={waiting ? `Last report · ${receipt.state}` : receipt.state} />
         <Typography variant="body2" aria-live="polite">
           {completed}/{receipt.targets.length} {checking ? 'nodes checked' : reviewed ? 'passed preflight' : 'on target'}
         </Typography>
@@ -76,7 +77,7 @@ function RolloutReceipt({ receipt, waiting }: { receipt: KernelRollout; waiting:
           <Box component="li" key={target.nodeId} sx={{ minWidth: 0, borderTop: 1, borderColor: 'divider', pt: 1 }}>
             <Stack direction="row" useFlexGap spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
               <Typography variant="body2" sx={{ fontWeight: 600 }}>{index + 1}. {target.name}</Typography>
-              <Chip size="small" variant="outlined" color={target.state === 'current' ? 'default' : tone[target.state]}
+              <Chip size="small" variant="outlined" sx={multilineChipSx} color={target.state === 'current' ? 'default' : tone[target.state]}
                 label={target.state === 'current' ? 'Current at preflight' : target.state} />
             </Stack>
             {target.reason && <Typography variant="body2">{target.reason}</Typography>}
@@ -226,6 +227,7 @@ function RolloutView({ nodes, canPlan, canApply, canReconcile, onSettled, operat
   const [planning, setPlanning] = useState(false);
   const [applying, setApplying] = useState<'apply' | 'reconcile' | null>(null);
   const inFlight = useRef(false);
+  const heading = useRef<HTMLHeadingElement>(null);
   const [submitted, setSubmitted] = useState(() => !!selectedId && wasSubmitted(marker));
   const [actionError, setActionError] = useState<string | null>(null);
   const [acknowledged, setAcknowledged] = useState<KernelRollout | null>(null);
@@ -286,11 +288,14 @@ function RolloutView({ nodes, canPlan, canApply, canReconcile, onSettled, operat
       return next;
     });
   };
-  const submit = async (operation: 'apply' | 'reconcile') => {
+  const submit = async (operation: 'apply' | 'reconcile', trigger: HTMLElement) => {
     if (inFlight.current || error || !receipt || receipt.id !== selectedId) return;
     if (operation === 'apply' ? !canApply || submitted || wasSubmitted(marker) || receipt.state !== 'planned'
       : !canReconcile || receipt.state !== 'uncertain') return;
     inFlight.current = true;
+    // The active button disappears or becomes disabled. Park keyboard focus
+    // before that happens so held Enter cannot activate a different command.
+    if (trigger.ownerDocument.activeElement === trigger) heading.current?.focus();
     followed.current = receipt.id;
     if (operation === 'apply') {
       markSubmitted(marker, true);
@@ -304,17 +309,22 @@ function RolloutView({ nodes, canPlan, canApply, canReconcile, onSettled, operat
       setAcknowledged(result);
     }
     catch (cause) {
-      setActionError('Request was not confirmed. Check the controller receipt. ' + (cause instanceof Error ? cause.message : String(cause)));
+      setActionError('Request unconfirmed. Check status. ' + (cause instanceof Error ? cause.message : String(cause)));
     } finally { inFlight.current = false; setApplying(null); void refresh(); }
   };
   return (
-    <Card variant="outlined" component="section" aria-label="Managed backend updates" sx={{ minWidth: 0 }}>
+    <Card variant="outlined" component="section" aria-label="Managed backend updates"
+      sx={{ minWidth: 0, overflowWrap: 'anywhere', '& button': { scrollMarginBlock: 8 } }}>
       <CardContent>
         <Stack spacing={1.5}>
           <Stack direction="row" useFlexGap spacing={1} sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
-            <Typography variant="subtitle2" sx={{ flex: '1 1 auto' }}>Managed backend updates</Typography>
-            {selectedId && <Button size="small" disabled={!!applying} onClick={() => select(null)}>Latest rollout</Button>}
+            <Typography component="h3" variant="subtitle2" ref={heading} tabIndex={-1}
+              sx={{ flex: '1 1 auto', minWidth: 0, overflowWrap: 'anywhere',
+                '&:focus-visible': { outline: '2px solid currentColor', outlineOffset: 2 } }}>
+              Managed backend updates
+            </Typography>
             {selectedId && <Button size="small" disabled={loading} onClick={() => void refresh()}>Check status</Button>}
+            {selectedId && <Button size="small" disabled={!!applying} onClick={() => select(null)}>Latest rollout</Button>}
             {canPlan && <Button size="small" variant="outlined" disabled={!!applying || waiting || receipt?.state === 'running' || receipt?.state === 'planning'} onClick={() => setPlanning(true)}>Plan update…</Button>}
           </Stack>
           {loading && <LinearProgress aria-label="Reading rollout receipt" />}
@@ -332,12 +342,12 @@ function RolloutView({ nodes, canPlan, canApply, canReconcile, onSettled, operat
             <RolloutReceipt receipt={receipt} waiting={waiting} />
             {canApply && !submitted && !waiting && receipt.state === 'planned' && <Box>
               {receipt.id === selectedId
-                ? <Button color="primary" variant="contained" disabled={Boolean(error) || loading} onClick={() => void submit('apply')}>Apply reviewed plan</Button>
+                ? <Button color="primary" variant="contained" disabled={Boolean(error) || loading} onClick={e => void submit('apply', e.currentTarget)}>Apply reviewed plan</Button>
                 : <Button variant="outlined" disabled={Boolean(error)} onClick={() => select(receipt.id)}>Review plan</Button>}
             </Box>}
             {canReconcile && receipt.state === 'uncertain' && <Box>
               {receipt.id === selectedId
-                ? <Button variant="outlined" loading={!!applying} disabled={Boolean(error) || loading} onClick={() => void submit('reconcile')}>Reconcile node status</Button>
+                ? <Button variant="outlined" loading={!!applying} disabled={Boolean(error) || loading} onClick={e => void submit('reconcile', e.currentTarget)}>Reconcile node status</Button>
                 : <Button variant="outlined" disabled={Boolean(error)} onClick={() => select(receipt.id)}>Inspect uncertain rollout</Button>}
             </Box>}
           </> : !loading && !error && <Typography variant="body2" color="text.secondary">

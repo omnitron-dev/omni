@@ -1949,6 +1949,19 @@ Retrying checks the recorded device, directory identity and lock again.
 
 ### Retiring installed development runtimes
 
+After an accepted local update, Xec hands cleanup to a separate process.
+Use `pnpm exec xec update local-sync --status` to compare the cleanup review
+with the accepted update digest. A queued job has only been handed off.
+The worker checks the current receipt, owner grant, cache and live controller
+again before it scans anything. A newer acceptance supersedes the old job.
+If cleanup is deferred, inspect its cache and installation results separately.
+Never replay a successful update to recover disk space.
+
+The collector keeps the update journals. It can release an obsolete role
+reference only along a continuous sequence of successful owner transfers
+ending at the current selection. A break, conflicting revision or failed
+recovery preserves the earlier references. All other references still apply.
+
 In the primary checkout, run `pnpm exec xec update local-cleanup --installed --status`.
 Inspect `protected` for the retention reasons, `candidates` for the exact
 artifact IDs and source revisions, and `pending` for interrupted cleanup.
@@ -1966,6 +1979,25 @@ It releases those locks before physical removal. A changed plan or interrupted
 job requires another status check and review. Keep the private queue intact
 during recovery. The ordinary build cleanup command cannot retire installations.
 Measure the filesystem after completion because clones may still share blocks.
+
+### Application archives and receiver uploads
+
+After a fresh deployment or handoff confirmation the controller can retire
+verified archives in its private releases directory. It keeps the five latest
+complete builds per project, selections, running processes, rollback targets,
+static assets and referenced producer builds. A shared override through
+`OMNITRON_RELEASES_DIR`, incomplete placement evidence or an outstanding
+operation prevents automatic retirement. Under the state writer lock the
+controller rechecks ownership and moves a candidate into `.retired` on the
+same volume. Only the verified archives are removed. The manifest remains
+available for auditing. This procedure does not remove deployed application
+directories on workers.
+
+A Linux receiver with the retention capability can discard the preceding
+upload after both ordinary installations have been verified. It keeps the
+installed copies, the verifier and the evidence for rollback. A timeout or
+an ambiguous reply defers cleanup. Inspection does not repeat the request.
+Neither process deletes seed transfers, database volumes or backups.
 
 ### Free space for local builds
 

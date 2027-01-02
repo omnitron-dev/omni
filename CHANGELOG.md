@@ -17,8 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Runtime preparation checks deployment and return in one read-only command, retaining independent cold-start previews and migration checks in both directions. Verification shares the initial file inventory and checks it again after reading the release.
 - Local builds can reuse verified pnpm installations across compatible checkouts. SDK inspections share a bounded pool of readers, and a receiver can reuse a verified archive already on the host. A single added named export can retain the sealed dependency graph after direct workspace links and nested pnpm validation are checked.
 - Fleet checks capacity on the staging and installation volumes before transfer. Host updates verify the service definitions and retained applications needed for rollback.
-
-- After local acceptance, cleanup checks the current owner and the installations still needed for restart or recovery. Incomplete evidence defers cleanup. An accepted direct Linux transition can discard a verified duplicate upload while preserving its independent return operator.
+- After local acceptance a background worker checks the current owner and the installations still needed for restart or recovery. Its progress appears in update status. Completed handoffs can release references to superseded versions while preserving their journals.
+- Confirmed application deployments can retire unused archives in the controller’s private store. Linux receivers and direct transitions can discard verified duplicate uploads while preserving independent installations and rollback evidence.
 - The optional `strict-v1` JSON-RPC health probe bounds the entire process group on supported images and rejects duplicate envelope fields.
 
 ### Fixed

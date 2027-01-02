@@ -698,7 +698,7 @@ localJournal('an atomic claim on another worker wins before withdrawal and keeps
   expect(x.debt()).toBe(4 * GiB + 1024);
 });
 
-localJournal('recovers one assigned session after a lost settlement reply and holds the next revision until release', async context => {
+async function assignedRecoveryFixture(context: TestContext) {
   const hash = (value: string) => createHash('sha256').update(value).digest('hex');
   const executor = randomUUID();
   const grant = (epoch: number) => [randomUUID(), executor, epoch, hash('roots')].join('/');
@@ -731,6 +731,59 @@ localJournal('recovers one assigned session after a lost settlement reply and ho
   const fence = { ...key, outcome: 'committed' as const, successor, fenceDigest: hash('writer stopped') };
   const recovery = { ...fence, permitDigest: digest };
   const options = { key, approval, authority, successor, permit, readFence: async () => recovery };
+  return { x, ticket, hash, settle, assigned, fence, recovery, options };
+}
+
+localJournal('keeps the in-flight recovery observation valid when another reader checks the same assignment', async context => {
+  const { x, options, settle, recovery } = await assignedRecoveryFixture(context);
+  const { authority, permit } = options;
+  const reader = x.open();
+  context.onTestFinished(() => reader.close());
+  vi.advanceTimersByTime(1);
+  settle.mockImplementationOnce(async request => {
+    // The first reader has persisted its claim but the owner has not received it yet.
+    const observations = x.model.observations.length;
+    expect(await reader.recoverCommitted(options)).toBe(false);
+    expect(x.model.observations).toHaveLength(observations);
+    await InfrastructureRpcService.prototype.settleStorage.call(authority, request);
+  });
+  expect(await x.operator.recoverCommitted(options)).toBe(true);
+  expect(await reader.recoverCommitted(options)).toBe(true);
+  expect(await authority.readStorageRecovery(permit)).toMatchObject({ state: 'settled', recovery });
+  expect(settle).toHaveBeenCalledOnce();
+  expect(x.execute).toHaveBeenCalledOnce();
+});
+
+localJournal('keeps the next approval ready until the receiver releases its settled recovery', async context => {
+  const { x, options, settle, recovery } = await assignedRecoveryFixture(context);
+  const { authority, permit, successor } = options;
+  vi.advanceTimersByTime(1);
+  expect(await x.operator.recoverCommitted(options)).toBe(true);
+  vi.advanceTimersByTime(1);
+  const dir = mkdtempSync(join(tmpdir(), 'next-storage-'));
+  const next = openStorageJournal({ file: join(dir, 'job.sqlite'), create: true, maxEntries: 1,
+    policy: { ...policy, expectedOwner: successor }, integrityKey: randomBytes(32),
+    execute: x.execute, readReceipt: async () => undefined });
+  context.onTestFinished(() => { next.close(); rmSync(dir, { recursive: true, force: true }); });
+  const approval = { ...options.approval, id: 'page-2', revision: 1 };
+  const key = next.approve(approval);
+  const withdraw = () => next.declineReady({ authority, approval, key });
+  expect(await withdraw()).toBe(false);
+  expect((await next.journal.resolve(key.id))?.state).toBe('ready');
+  expect(settle).toHaveBeenCalledOnce();
+  await authority.guardStorageRecovery({ action: 'release', permit, recovery, snapshot: (await authority.observeStorage()).id });
+  vi.advanceTimersByTime(1);
+  expect(await withdraw()).toBe(true);
+  expect((await next.journal.resolve(key.id))?.state).toBe('withdrawn');
+  expect(x.status()).toMatchObject({ revision: 2, declined: key });
+  expect(settle).toHaveBeenCalledTimes(2);
+  expect(x.execute).toHaveBeenCalledOnce();
+});
+
+localJournal('recovers one assigned session after a lost settlement reply and holds the next revision until release', async context => {
+  const { x, ticket, hash, settle, assigned, fence, recovery, options } = await assignedRecoveryFixture(context);
+  const { key, approval, authority, successor, permit } = options;
+  const { digest } = assigned;
   // A new sample at the acquisition instant must not consume the one settlement attempt.
   expect(await x.operator.recoverCommitted(options)).toBe(false);
   vi.advanceTimersByTime(1);

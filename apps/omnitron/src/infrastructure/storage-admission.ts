@@ -336,7 +336,10 @@ export class StorageAdmission {
     const ledger = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }));
     const id = jobKey(scope);
     const headroom = scope.headroom === undefined ? undefined : this.headroom(ledger, scope, scope.headroom);
-    const query = scope.declineId === undefined ? undefined : declineCheck(ledger, id, scope.declineId);
+    // Older journals require a positive check before withdrawing a ready
+    // row. Withhold it until the previous receiver explicitly releases.
+    const query = scope.declineId === undefined || ledger.jobs[id]?.guard?.kind === 'recovery'
+      ? undefined : declineCheck(ledger, id, scope.declineId);
     const job = ledger.jobs[id], last = query ? query.release : ledger.lastGuards?.[id];
     return {
       ...(headroom && { headroom }),

@@ -738,7 +738,8 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     const readStatus = () => authority.storageStatus({ ...scope, declineId: key.id });
     const matchesRelease = (s: StorageStatus, floor: number) => {
       const scopedCheck = s.declineCheck;
-      if (!scopedCheck || s.declineGuard !== undefined || !Number.isSafeInteger(scopedCheck.sampledAfterMs) ||
+      if (!scopedCheck || s.declineGuard !== undefined || s.recoveryPermitDigest !== undefined ||
+          s.recoveryAcquiredMs !== undefined || !Number.isSafeInteger(scopedCheck.sampledAfterMs) ||
           scopedCheck.sampledAfterMs < floor || !same(scopedCheck, { id: key.id, released: release !== undefined,
             sampledAfterMs: scopedCheck.sampledAfterMs })) return false;
       const { lastDeclineGuard, declineAfterMs } = s;
@@ -819,21 +820,26 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     const confirmed = (status: typeof current) => status.revision === key.revision + 1 &&
       released(status) && status.declined === undefined && status.lastCommitted === key.id &&
       status.recoveryPermitDigest === permitDigest && status.recoveryAcquiredMs === assignedAt && same(status.recovered, recovery);
-    const first = await observe(authority, successor, current);
-    if (!first) return false;
-    if (!ticket) return confirmed(current) && transaction(false, () => read(key.id).row?.settling === 'recovery') &&
-      confirmed(await authority.storageStatus(scope));
+    const claimed = () => transaction(false, () => read(key.id).row?.settling === 'recovery');
+    if (!ticket) {
+      if (!confirmed(current) || !claimed() || !(await observe(authority, successor, current))) return false;
+      return confirmed(await authority.storageStatus(scope));
+    }
+    // The winning settlement depends on its observation remaining current.
+    // A competing reader may resume on either side of an asynchronous lookup.
     if (current.submitted !== true || current.revision !== key.revision || current.lastCommitted === key.id ||
         current.outstandingVersionDigest !== createHash('sha256').update(key.version).digest('hex') || !id(ticket.token) ||
         !same(ticket, { ...scope, owner, batch: key.id, revision: key.revision, token: ticket.token,
           expiresAt: ticket.expiresAt, observedSettlement: true }) ||
-        !(Date.parse(first.measuredAt) > Date.parse(ticket.expiresAt))) return false;
+        claimed()) return false;
+    const first = await observe(authority, successor, current);
+    if (!first || !(Date.parse(first.measuredAt) > Date.parse(ticket.expiresAt))) return false;
 
     // The normal settlement might already have been claimed before a crash.
     // A separate durable CAS allows one recovery, including across processes.
     // Complete all application reads before consuming that one attempt.
     if (!same(await readFence(key), recovery) || !same(await receipt(key), evidence) ||
-        !matchesApproval(approval, key) || !same(await authority.storageStatus(scope), current)) return false;
+        !matchesApproval(approval, key) || !same(await authority.storageStatus(scope), current) || claimed()) return false;
     const snapshot = await observe(authority, successor, current);
     if (!snapshot || snapshot.id === first.id || snapshot.id === acquisitionSample ||
         !(Date.parse(snapshot.measuredAt) > Math.max(assignedAt ?? 0, Date.parse(ticket.expiresAt))) ||

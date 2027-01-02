@@ -239,10 +239,11 @@ class PendingWorktrees extends Error {
 }
 
 // Negative check only. A clean checkout is never evidence for admission.
-// Inspect the previous scope before spending minutes on a new build. Allow
-// clean commits made since acceptance and leave pinned revisions to native.
+// A clean commit may advance an ordinary SDK. A scoped launch approval
+// binds the exact revision to its stop. A new approval would itself change
+// the automatic scope, so report that conflict before building a candidate.
 export async function checkConsumerWorktrees(stacks, run = releaseCommand, signal) {
-  const results = new Map(), blocked = [];
+  const results = new Map(), revisions = new Map(), blocked = [];
   let uncertain = false;
   for (const stack of stacks) {
     signal?.throwIfAborted();
@@ -256,13 +257,22 @@ export async function checkConsumerWorktrees(stacks, run = releaseCommand, signa
         blocked.push(label + ' (registration changed)');
         continue;
       }
+      const git = args => run(root, 'git', ['--no-optional-locks', '--no-replace-objects',
+        '-c', 'core.fsmonitor=false', ...args], { timeoutMs: 15_000, env: controllerEnvironment(), ...(signal && { signal }) });
       if (!results.has(root)) {
-        const status = await run(root, 'git', ['--no-optional-locks', '--no-replace-objects',
-          '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '--untracked-files=normal',
-          '--ignore-submodules=none'], { timeoutMs: 15_000, env: controllerEnvironment(), ...(signal && { signal }) });
+        const status = await git(['status', '--porcelain=v1', '--untracked-files=normal', '--ignore-submodules=none']);
         results.set(root, Boolean(status.trim()));
       }
       if (results.get(root)) blocked.push(label + ' (uncommitted changes)');
+      else if (sdk.scopedReview) {
+        if (!revisions.has(root)) revisions.set(root, (await git(['rev-parse', '--verify', 'HEAD^{commit}'])).trim());
+        const revision = revisions.get(root);
+        if (!sameConsumerFormat(revision, stack.registrySdk.revision)) throw Error('Unexpected consumer revision');
+        if (revision !== stack.registrySdk.revision) {
+          uncertain = true;
+          blocked.push(label + ' (revision differs from accepted scopedReview. Inspect xec update local-sync --status and review the stack launch manually)');
+        }
+      }
     } catch {
       signal?.throwIfAborted();
       uncertain = true;

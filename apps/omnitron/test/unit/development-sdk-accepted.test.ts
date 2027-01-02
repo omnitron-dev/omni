@@ -672,6 +672,8 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       await fs.writeFile(path.join(dir, 'pnpm-workspace.yaml'), settings);
       await fs.writeFile(path.join(dir, 'pnpm-lock.yaml'), lock);
       await fs.writeFile(path.join(dir, 'entry.js'), dir === source ? 'void 0' : 'void 1');
+      await fs.mkdir(path.join(dir, 'research'));
+      await fs.writeFile(path.join(dir, 'research/notes.md'), 'original notes');
       if (dir === checkout && changedLaunch) {
         for (const app of [api, worker]) {
           await fs.mkdir(app.cwd, { recursive: true });
@@ -829,7 +831,23 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       sdk.inspectRuntimeRegistrySdk(checkout, stack, live.stopOperation.id, undefined, owner);
     const gate = (reviewed?: (typeof runtime)[]) => sdk.preflightRuntimeRegistrySdks(
       [{ registeredPath: checkout, stack: runtime, stop: live.stopOperation.id }], authority, reviewed);
-    if (!changedLaunch) await gate();
+    if (!changedLaunch) {
+      await gate();
+      const baseline = await inspect();
+      expect(baseline?.revision).toBe(revision);
+      expect(baseline?.scopedReview).toBeUndefined();
+      await fs.writeFile(path.join(checkout, 'research/notes.md'), 'changed notes');
+      await expect(gate()).rejects.toThrow('clean vendored checkouts');
+      await commit(checkout, 'Update notes');
+      await gate();
+      const fresh = await inspect();
+      expect(fresh).toEqual({ ...baseline, revision: await git(checkout, 'rev-parse', 'HEAD'),
+        tree: await git(checkout, 'rev-parse', 'HEAD^{tree}') });
+      expect(fresh?.revision).not.toBe(revision);
+      await expect(gate([{ ...runtime, registrySdk: baseline! }])).rejects.toThrow('clean vendored checkouts');
+      await gate([{ ...runtime, registrySdk: fresh! }]);
+      await git(checkout, 'checkout', '-q', '--detach', revision);
+    }
     if (changedLaunch) {
       await expect(gate()).rejects.toThrow(/exact accepted.*workspace\/dev.*local-sync --status/);
       await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision)).rejects.toThrow('approve the exact digest');
@@ -992,6 +1010,20 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision, { check: true })).rejects.toThrow('different scoped SDK evidence');
       await fs.writeFile(proof, bytes);
 
+      // Real accepted handoff. No application input or watch changed.
+      const readNative = () => sdk.preflightRuntimeRegistrySdks(
+        [{ registeredPath: checkout, stack: inherited, stop: live.stopOperation.id }], successorOwner);
+      await readNative();
+      await fs.writeFile(path.join(checkout, 'research/notes.md'), 'changed notes');
+      await expect(readNative()).rejects.toThrow('clean vendored checkouts');
+      await commit(checkout, 'Update notes');
+      const notes = await git(checkout, 'rev-parse', 'HEAD');
+      await expect(readNative()).rejects.toThrow('revision differs from scopedReview');
+      await expect(inspect(inherited, successorOwner)).rejects.toThrow('exact accepted');
+      await expect(sdk.reattestRegistrySdk(checkout, 'dev', notes, { check: true })).rejects.toThrow('outside the accepted static boundary');
+      await git(checkout, 'checkout', '-q', '--detach', revision);
+      await readNative();
+
       // Static reviews after this handoff use the same stop approval and
       // original accepted tree. Neither a preview nor a stale digest writes.
       const assetProof = (key: string) => path.join(state(checkout), 'registry-checkout-' + key + '.json');
@@ -1013,6 +1045,7 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
         return stored;
       };
       const firstAsset = await changeStyle('navy'), firstBytes = await approve(firstAsset);
+      await expect(readNative()).rejects.toThrow('revision differs from scopedReview');
       const nextAsset = await changeStyle('green');
       const replay = () => sdk.reattestRegistrySdk(checkout, 'dev', nextAsset.revision, { review: nextAsset.digest });
       const physical = live.runtimeScope;

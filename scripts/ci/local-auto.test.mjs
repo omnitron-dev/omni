@@ -101,6 +101,55 @@ test('checks consumer status before any preparation, without pinning an old comm
   assert.deepEqual(calls, [{ status: true }, { status: true }]);
 });
 
+for (const format of ['sha1', 'sha256']) test('stops at a clean docs commit before building only for scopedReview (' + format + ')', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'local-auto-scope-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const git = async (...args) => (await promisify(execFile)('git', args, { cwd: root })).stdout.trim();
+  const commit = () => git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '--no-gpg-sign', '-qam', 'notes');
+  await git('init', '-q', '--object-format=' + format);
+  await fs.mkdir(path.join(root, 'research'));
+  const file = path.join(root, 'research', 'notes.md');
+  await fs.writeFile(file, 'original');
+  await git('add', '--', 'research/notes.md');
+  await commit();
+  const { previous, review, calls } = fixture({ registry: true });
+  const stack = previous.plan.stacks[0];
+  stack.path = root;
+  Object.assign(stack.registrySdk, { root, registeredPath: root, revision: await git('rev-parse', 'HEAD'),
+    tree: await git('rev-parse', 'HEAD^{tree}'), scopedReview: { startReview: stack.startReview, digest: id('e') } });
+  previous.acceptance.stacks[0].registrySdk = structuredClone(stack.registrySdk);
+  previous.digest = digest(previous.plan);
+  await checkConsumerWorktrees([stack]);
+  await fs.writeFile(file, 'revised');
+  await assert.rejects(checkConsumerWorktrees([stack]), /uncommitted changes/);
+  await commit();
+  await assert.rejects(synchronizeDevelopment({
+    ...review, expected: revision, checkConsumers: checkConsumerWorktrees,
+    sleep: () => assert.fail('a scoped mismatch cannot wait for a clean checkout'),
+  }), /demo\/dev .*scopedReview.*local-sync --status/);
+  assert.deepEqual(calls, [{ status: true }]);
+  delete stack.registrySdk.scopedReview;
+  await checkConsumerWorktrees([stack]);
+});
+
+test('one clean HEAD per shared root, each scoped revision checked independently without exposing Git output', async () => {
+  const { previous } = fixture({ registry: true });
+  const stack = previous.plan.stacks[0], root = await fs.realpath(os.tmpdir());
+  stack.path = stack.registrySdk.registeredPath = stack.registrySdk.root = root;
+  const scoped = { ...stack, registrySdk: { ...stack.registrySdk, scopedReview: { startReview: stack.startReview, digest: id('e') } } };
+  const second = { ...scoped, stack: 'other', registrySdk: { ...scoped.registrySdk, revision: old } };
+  const calls = [];
+  await assert.rejects(checkConsumerWorktrees([stack, scoped, second], async (_, program, args) => {
+    assert.equal(program, 'git');
+    calls.push(args.find(arg => arg === 'status' || arg === 'rev-parse'));
+    return args.includes('status') ? '' : stack.registrySdk.revision;
+  }), /^Error: Automatic update stopped before preparation\. Check demo\/other .*scopedReview/);
+  assert.deepEqual(calls, ['status', 'rev-parse']);
+  await assert.rejects(checkConsumerWorktrees([scoped], async (_, __, args) => args.includes('status') ? '' : 'private'),
+    { message: 'Automatic update stopped before preparation. Check demo/dev (cannot verify checkout)' });
+});
+
 function pendingProject(root, status) {
   return stacks => checkConsumerWorktrees(stacks.map(stack => ({
     ...stack, path: root, registrySdk: { ...stack.registrySdk, registeredPath: root, root },

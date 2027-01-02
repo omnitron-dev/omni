@@ -1845,6 +1845,11 @@ unpinned run reports the blockage immediately. A read failure, changed
 registration or changed producer stops the wait. Once the projects are clean,
 the command checks the accepted receipt and the worktrees again before the
 full native review. It never repeats activation to resolve a lost reply.
+When a stack has an accepted `scopedReview`, its launch approval binds the
+exact project commit to the retained stop. Even a documentation-only commit
+requires manual review. The command names the affected stack and stops
+before building. Inspect `pnpm exec xec update local-sync --status` and
+review the stack launch. A watch event cannot renew that approval.
 Independent builds can still use `local-stage`.
 The previous receipt must be accepted and include Console. Only healthy
 working trees with identical launch reviews, infrastructure, watches and

@@ -7,13 +7,30 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import { reservedHostBytes } from '../../src/infrastructure/storage-admission.js';
-import { openStorageJournal, storageTopology, type StorageJobKey } from '../../src/shared/storage-batch.js';
+import { openStorageJournal, storageSuccessor, storageTopology, type StorageJobKey } from '../../src/shared/storage-batch.js';
 import { originalJournal, ownerStore, scope, type Attempt, type Receiver } from '../fixtures/storage-owner.js';
 
 const supported = typeof process.getuid === 'function' &&
   typeof process.getBuiltinModule('node:sqlite')?.DatabaseSync.prototype.enableDefensive === 'function';
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const id = 'page-1';
+
+it('compares observed execution grants across executor restarts without weakening the root or epoch checks', () => {
+  const instance = randomUUID(), executor = randomUUID(), roots = hash('roots');
+  const previous = [instance, executor, 7, roots].join('/');
+  const successor = [randomUUID(), randomUUID(), 8, roots].join('/');
+  expect(storageSuccessor(previous, successor)).toBe(8);
+  expect(storageSuccessor(previous, [randomUUID(), executor, 9, roots].join('/'))).toBe(9);
+  for (const invalid of [
+    [instance, randomUUID(), 8, roots].join('/'),
+    [randomUUID(), executor, 8, hash('different')].join('/'),
+    [randomUUID(), executor, 7, roots].join('/'),
+    [randomUUID(), executor, '08', roots].join('/'),
+    successor + '/extra', randomUUID(),
+  ]) expect(storageSuccessor(previous, invalid)).toBeUndefined();
+  expect(storageSuccessor(successor, previous)).toBeUndefined();
+  expect(storageSuccessor(instance, successor)).toBeUndefined();
+});
 
 for (const phase of ['commit', 'decline'] as const) it.runIf(supported)(
   `fences the original process and recovers one ${phase} after losing both acknowledgements`,

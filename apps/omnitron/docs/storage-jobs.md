@@ -621,6 +621,12 @@ method and the operator client out of the application's ID interface.
 
 Reopen the original journal with its original policy. Reconstruct the full
 approval independently. Pin the successor from a reviewed observation.
+The trusted receiver can import `storageSuccessor` from
+`@omnitron-dev/omnitron/storage-batch`. Pass the original owner and the
+new `observeStorage().owner`. The comparison returns the newer epoch for a
+different instance on the same roots, even if the executor also changed.
+Stop on `undefined`. The receiver still needs independent evidence that
+the previous writer can no longer commit.
 Supply a read-only lookup of an existing durable receiver record containing
 the complete original key, `outcome: 'committed'`, `successor` and a lowercase
 SHA-256 `fenceDigest` of the evidence excluding the old writer. The scheduler

@@ -36,16 +36,19 @@ try {
   const consumer = path.join(temp, 'consumer.js');
   await fs.writeFile(consumer, `
     export * as api from '@omnitron-dev/omnitron/storage-bootstrap';
-    export { openStorageJournal, readStorageHeadroom } from '@omnitron-dev/omnitron/storage-batch';
+    export { openStorageJournal, readStorageHeadroom, storageSuccessor } from '@omnitron-dev/omnitron/storage-batch';
     export const storage = import.meta.resolve('@omnitron-dev/omnitron/storage-batch');
     export { verifyInstalledRuntime } from '@omnitron-dev/omnitron/runtime';
     export const resolved = import.meta.resolve('@omnitron-dev/omnitron/storage-bootstrap');
   `);
-  const { api, storage, openStorageJournal, readStorageHeadroom, verifyInstalledRuntime, resolved } =
+  const { api, storage, openStorageJournal, readStorageHeadroom, storageSuccessor, verifyInstalledRuntime, resolved } =
     await import(pathToFileURL(consumer).href);
   assert.equal(resolved, pathToFileURL(path.join(dist, 'orchestrator/storage-bootstrap.js')).href);
   assert.equal(storage, pathToFileURL(path.join(dist, 'shared/storage-batch.js')).href);
   assert.deepEqual(Object.keys(api), ['startStorageBootstrap']);
+  const grant = epoch => [randomUUID(), randomUUID(), epoch, 'a'.repeat(64)].join('/');
+  assert.equal(storageSuccessor(grant(1), grant(2)), 2);
+  assert.equal(storageSuccessor(grant(2), grant(2)), undefined);
   // The consumer and its owner must agree on compiled snapshot and debt encoding.
   const { StorageAdmission } = await load('infrastructure/storage-admission');
   const GiB = 1024 ** 3;

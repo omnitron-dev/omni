@@ -31,6 +31,7 @@ export function storageGrant(authority: string) {
   return { instance, epoch, roots };
 }
 
+/** Return the observed successor epoch on the same roots. The receiver must still fence the previous writer. */
 export function storageSuccessor(previous: string, successor: string) {
   const before = storageGrant(previous), after = storageGrant(successor);
   return before && after && before.instance !== after.instance && before.roots === after.roots &&

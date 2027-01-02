@@ -8,6 +8,7 @@ import { checkedEmptyPairPreview, emptySystemIntent } from '../../apps/omnitron/
 import { deliveryRecipient, platformDeployment } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
 import { BACKEND_ACTIVITY_COUNTERS } from '../../apps/omnitron/src/shared/dto/backend.ts';
 import { deploy } from './deploy.js';
+import { command } from '../commands/update.js';
 import { consoleDeploy, initialConsolePolicy } from './console-deploy.js';
 import { platformJournal } from '../../apps/omnitron/src/services/platform-update.ts';
 import { readPrivateRecord as read, writePrivateRecord as write } from '../../apps/omnitron/src/daemon/execution-journal.ts';
@@ -15,6 +16,9 @@ import { inventory } from './inventory.js';
 import { compareStackReviews } from './stack-reviews.js';
 
 const sha = value => createHash('sha256').update(value).digest('hex');
+test('the native Xec loader can resolve the complete update command before compilation', () => {
+  assert.equal(typeof command, 'function');
+});
 const a = { commit: 'a'.repeat(40), runtime: sha('original') };
 const c = { commit: 'c'.repeat(40), runtime: sha('candidate') };
 const roles = ({ runtime }) => ({ owner: runtime, guardian: runtime, backend: runtime });

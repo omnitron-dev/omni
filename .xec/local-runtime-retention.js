@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { parseStrict } from '../apps/omnitron/data/operations/recovery-observations.js';
 import { parseBuildStamp } from '../apps/omnitron/src/shared/build-stamp.ts';
 import { readRuntimeManifest } from '../apps/omnitron/src/shared/runtime-artifact.ts';
-import { RUNTIME_UPDATE_TERMINAL_PHASES } from '../apps/omnitron/src/shared/dto/runtime-update.ts';
+import { RUNTIME_UPDATE_TERMINAL_PHASES } from '../apps/omnitron/src/shared/dto/runtime-phases.ts';
 
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const policy = Object.freeze({ keepNewest: 5, minAgeDays: 7 });

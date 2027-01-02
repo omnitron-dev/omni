@@ -3,6 +3,8 @@ import type { IProjectInfo, IStackInfo, SelectedRelease, StackRevalidation, Stac
 import type { StackExecutionScope } from './stack-execution.js';
 import type { OperationReceipt } from './execution-operations.js';
 import { emptySystemIntent } from '../system-preview.js';
+import type { RuntimeUpdatePhase } from './runtime-phases.js';
+export { RUNTIME_UPDATE_TERMINAL_PHASES, type RuntimeUpdatePhase } from './runtime-phases.js';
 
 /** Scope of the platform service supervising the runtime. */
 export type ServiceScope = 'user' | 'system';
@@ -343,11 +345,6 @@ export interface PreparedRuntimeUpdate {
   digest: string;
   plan: RuntimeUpdatePlan;
 }
-
-export type RuntimeUpdatePhase = 'draining' | 'aborted' | 'stopping' | 'starting' | 'verifying' | 'accepted' | 'failed'
-  | 'stopping-candidate' | 'restoring' | 'rolled-back' | 'recovery-required';
-
-export const RUNTIME_UPDATE_TERMINAL_PHASES = ['accepted', 'rolled-back', 'aborted'] as const satisfies readonly RuntimeUpdatePhase[];
 
 export interface RuntimeUpdateAcceptance {
   backend: string;

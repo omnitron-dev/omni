@@ -9,6 +9,7 @@
 import { createPublicKey } from 'node:crypto';
 import { Kysely, PostgresDialect, MysqlDialect, SqliteDialect, CamelCasePlugin, sql } from 'kysely';
 import { describeError } from './utils/describe-error.js';
+import { QueryMeter, runHealthQuery } from './query-metrics.js';
 import { setTransactionIsolationDefault } from './transaction/transaction.context.js';
 import { openSqliteDatabase } from './exports/sqlite.js';
 
@@ -129,6 +130,7 @@ import type {
   DatabaseConnection,
   DatabaseDialect,
   DatabaseModuleOptions,
+  DatabaseQueryMetrics,
   IDatabaseManager,
   DatabaseEvent,
   DatabaseEventType,
@@ -277,11 +279,7 @@ interface ConnectionInfo {
    * storing it is what lets the health-check loop tell "down" from "wrong".
    */
   permanent?: boolean;
-  metrics: {
-    queryCount: number;
-    errorCount: number;
-    totalQueryTime: number;
-  };
+  metrics: QueryMeter;
   /** Pool-specific metrics for monitoring */
   poolMetrics: PoolMetrics;
 }
@@ -442,6 +440,7 @@ export class DatabaseManager implements IDatabaseManager {
    * Configurable via options.healthCheck.interval, default 30s.
    */
   private readonly healthCheckIntervalMs: number;
+  readonly slowQueryThresholdMs: number;
 
   /** The driver's query can outlive a caller's deadline. Each new pool gets its own probe. */
   private readonly healthQueries = new WeakMap<Kysely<unknown>, Promise<unknown>>();
@@ -455,6 +454,10 @@ export class DatabaseManager implements IDatabaseManager {
 
   constructor(options: DatabaseModuleOptions, logger: ILogger) {
     this.options = options || {};
+    this.slowQueryThresholdMs = this.options.slowQueryThresholdMs ?? 500;
+    if (!Number.isFinite(this.slowQueryThresholdMs) || this.slowQueryThresholdMs < 0) {
+      throw new RangeError('slowQueryThresholdMs must be a finite, non-negative number');
+    }
     if (options?.defaultIsolationLevel && options.transactionOptions?.defaultIsolationLevel &&
         options.defaultIsolationLevel !== options.transactionOptions.defaultIsolationLevel) {
       throw new Error('Conflicting default transaction isolation levels');
@@ -906,11 +909,7 @@ export class DatabaseManager implements IDatabaseManager {
       connected: false,
       connecting: true,
       consecutiveFailures: 0,
-      metrics: {
-        queryCount: 0,
-        errorCount: 0,
-        totalQueryTime: 0,
-      },
+      metrics: new QueryMeter(this.slowQueryThresholdMs),
       poolMetrics: {
         totalConnections: 0,
         idleConnections: 0,
@@ -930,7 +929,7 @@ export class DatabaseManager implements IDatabaseManager {
 
     try {
       // Create Kysely instance based on dialect
-      const { instance, pool } = await this.createKyselyInstance(config);
+      const { instance, pool } = await this.createKyselyInstance(config, info.metrics);
       info.instance = instance;
       info.pool = pool;
       const isolationLevel = this.options.transactionOptions?.defaultIsolationLevel ?? this.options.defaultIsolationLevel;
@@ -1042,7 +1041,8 @@ export class DatabaseManager implements IDatabaseManager {
    * Create Kysely instance based on dialect
    */
   private async createKyselyInstance(
-    config: DatabaseConnection
+    config: DatabaseConnection,
+    metrics = new QueryMeter(this.slowQueryThresholdMs),
   ): Promise<{ instance: Kysely<unknown>; pool?: Pool | mysql.Pool | Database }> {
     switch (config.dialect) {
       case 'postgres': {
@@ -1163,7 +1163,7 @@ export class DatabaseManager implements IDatabaseManager {
           }
         });
 
-        const dialect = new PostgresDialect({ pool });
+        const dialect = new PostgresDialect({ pool, onCreateConnection: metrics.onCreateConnection });
         const kyselyPlugins = this.options.camelCase ? [new CamelCasePlugin()] : [];
         const instance = new Kysely<unknown>({
           dialect,
@@ -1266,7 +1266,7 @@ export class DatabaseManager implements IDatabaseManager {
           }
         });
 
-        const dialect = new MysqlDialect({ pool });
+        const dialect = new MysqlDialect({ pool, onCreateConnection: metrics.onCreateConnection });
         const mysqlPlugins = this.options.camelCase ? [new CamelCasePlugin()] : [];
         const instance = new Kysely<unknown>({
           dialect,
@@ -1304,7 +1304,7 @@ export class DatabaseManager implements IDatabaseManager {
         // Set busy timeout at SQLite level as well (in milliseconds)
         database.pragma('busy_timeout = 5000');
 
-        const dialect = new SqliteDialect({ database });
+        const dialect = new SqliteDialect({ database, onCreateConnection: metrics.onCreateConnection });
         const sqlitePlugins = [sqliteDateSerializerPlugin()];
         if (this.options.camelCase) {
           sqlitePlugins.push(new CamelCasePlugin() as any);
@@ -1434,7 +1434,8 @@ export class DatabaseManager implements IDatabaseManager {
       // their own deadlines and trigger recovery even if the driver hangs.
       let query = this.healthQueries.get(db);
       if (!query) {
-        query = sql`SELECT 1 AS health_check`.execute(db).finally(() => this.healthQueries.delete(db));
+        query = runHealthQuery(() => sql`SELECT 1 AS health_check`.execute(db))
+          .finally(() => this.healthQueries.delete(db));
         this.healthQueries.set(db, query);
       }
       await Promise.race([
@@ -2026,17 +2027,21 @@ export class DatabaseManager implements IDatabaseManager {
   /**
    * Get connection metrics
    */
-  getMetrics(name?: string): Record<string, unknown> {
-    if (name) {
+  getMetrics(): Record<string, DatabaseQueryMetrics>;
+  getMetrics(name: string): DatabaseQueryMetrics | Partial<Record<keyof DatabaseQueryMetrics, never>>;
+  getMetrics(name?: string): Record<string, unknown>;
+  getMetrics(name?: string): Record<string, DatabaseQueryMetrics> | DatabaseQueryMetrics {
+    if (name !== undefined) {
       const info = this.connections.get(name);
-      return info?.metrics || {};
+      return info ? info.metrics.snapshot(info.connected) : {};
     }
+    return Object.fromEntries(Array.from(this.connections, ([key, info]) => [key, info.metrics.snapshot(info.connected)]));
+  }
 
-    const metrics: Record<string, unknown> = {};
-    for (const [connName, info] of this.connections) {
-      metrics[connName] = info.metrics;
-    }
-    return metrics;
+  /** Start a new query window without resetting independent pool telemetry. */
+  resetQueryMetrics(name?: string): void {
+    if (name !== undefined) this.connections.get(name)?.metrics.reset();
+    else for (const info of this.connections.values()) info.metrics.reset();
   }
 
   /**

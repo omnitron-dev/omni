@@ -27,6 +27,45 @@ export function database(connection: string) {
 
 Pass a PostgreSQL connection URL from application configuration and add the returned module to your Titan application. Resolve `DATABASE_MANAGER` to obtain the configured connections. Install the driver required by your chosen dialect; native SQLite drivers must match the Node runtime.
 
+## Measuring completed queries
+
+Set `slowQueryThresholdMs` on `TitanDatabaseModule.forRoot` or `DatabaseManager`.
+The default is 500 ms. A duration exactly at the threshold counts as slow.
+Zero counts every completion. Negative and non-finite thresholds are invalid.
+
+```ts
+const sample = manager.getMetrics('default');
+if (sample.available) {
+  const { generation, queryCount, totalQueryTime, errorCount, slowQueryCount,
+    slowQueryThresholdMs, healthQueries } = sample;
+  // Compare two samples only if both are available and their generations match.
+}
+```
+
+`getMetrics()` returns a detached snapshot per registered pool without issuing a
+query. An unknown name returns `{}`. The top-level counters include successful and
+failed application calls through managed Kysely connections. Each driver execution
+counts once, including transaction statements. A stream counts once when it ends,
+fails or closes early. Its elapsed time includes time spent consuming rows.
+`totalQueryTime` sums monotonic milliseconds from driver dispatch through settlement.
+Pool wait, raw pool calls and compilation are outside this measurement.
+`errorCount` and `slowQueryCount` are overlapping subsets of `queryCount`.
+Counters contain no statement text, arguments, results or exception details.
+
+`healthQueries` has the same four counters for startup, periodic, manual and
+indicator probes, including `kyseraHealthCheck()`. Concurrent checks sharing
+a probe count one execution. A caller timing out ends only its wait. Application
+SQL identical to a probe still counts as application work.
+
+`DatabaseHealthIndicator.check().metrics` sums these two groups separately across
+the current pools and computes `averageQueryTime` from the application total and
+count. Its `available` requires at least one registered pool and all registered
+pools to be connected and instrumented. Treat missing or false availability as unavailable.
+The opaque aggregate `generation` changes on pool replacement, restart, membership
+change or `manager.resetQueryMetrics(name?)`. Omitting the name resets every pool.
+Completions already in flight stay with their old counters. Pool statistics have
+their own independent `resetPoolMetrics` method.
+
 ## Auditing repository writes
 
 Set `plugins.builtIn.audit.auditTable` to the journal table name. The legacy

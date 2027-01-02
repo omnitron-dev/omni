@@ -230,6 +230,8 @@ export interface DatabaseModuleOptions {
   /** NOT IMPLEMENTED — nothing reads this; see `autoMigrate`. */
   failOnMigrationError?: boolean;
   healthCheck?: boolean;
+  /** Count completed driver calls lasting at least this many milliseconds. Default 500. */
+  slowQueryThresholdMs?: number;
   /** Bounds closeAll(): after this many ms it stops waiting on connections
    *  whose destroy() has not settled and logs which ones they were. */
   shutdownTimeout?: number;
@@ -370,7 +372,26 @@ export interface TransactionHealthStatus {
   nested: number;
 }
 
-export interface DatabaseMetrics {
+export type DatabaseQueryCounters = {
+  queryCount: number;
+  slowQueryCount: number;
+  errorCount: number;
+  /** Cumulative elapsed milliseconds, including failed calls. */
+  totalQueryTime: number;
+};
+
+export type DatabaseQueryMetrics = DatabaseQueryCounters & {
+  /** False if any contributing connection is unavailable or uninstrumented. */
+  available: boolean;
+  /** Compare deltas only within the same generation. */
+  generation: string;
+  slowQueryThresholdMs: number;
+  /** Disjoint from the top-level application counters. */
+  healthQueries: DatabaseQueryCounters;
+};
+
+// Earlier health snapshots expose only the original counters.
+export interface DatabaseMetrics extends Partial<DatabaseQueryMetrics> {
   queryCount: number;
   slowQueryCount: number;
   errorCount: number;

@@ -5,6 +5,8 @@
  */
 
 import { Injectable, Inject } from '@omnitron-dev/titan/decorators';
+import { createHash } from 'node:crypto';
+import { addQueryCounters, emptyQueryCounters, runHealthQuery } from './query-metrics.js';
 import type { Pool } from 'pg';
 import { DatabaseManager } from './database.manager.js';
 import { DATABASE_MANAGER } from './database.constants.js';
@@ -12,6 +14,7 @@ import type {
   DatabaseHealthCheckResult,
   ConnectionHealthStatus,
   DatabaseMetrics,
+  DatabaseQueryMetrics,
 } from './database.types.js';
 import { createNullLogger, type ILogger } from '@omnitron-dev/titan/module/logger';
 import { checkDatabaseHealth, type HealthCheckResult } from '@kysera/infra';
@@ -101,29 +104,28 @@ export class DatabaseHealthIndicator {
     }
   }
 
-  private getMetrics(): DatabaseMetrics {
-    const allMetrics = this.manager.getMetrics();
-
-    const aggregated: DatabaseMetrics = {
-      queryCount: 0,
-      slowQueryCount: 0,
-      errorCount: 0,
+  private getMetrics(): DatabaseMetrics & DatabaseQueryMetrics {
+    const samples = Object.values(this.manager.getMetrics());
+    const aggregated = {
+      ...emptyQueryCounters(),
+      healthQueries: emptyQueryCounters(),
+      available: samples.length > 0 && samples.every(sample => sample.available),
+      // Rotates even if a replaced pool has already surpassed its old count.
+      generation: createHash('sha256').update(samples.map(sample => sample.generation).sort().join('/')).digest('hex'),
+      slowQueryThresholdMs: this.manager.slowQueryThresholdMs,
       averageQueryTime: 0,
-      connectionCount: this.manager.getConnectionNames().length,
+      connectionCount: samples.length,
       transactionCount: 0,
       rollbackCount: 0,
     };
 
-    let totalQueryTime = 0;
-    for (const metrics of Object.values(allMetrics)) {
-      const m = metrics as unknown as Record<string, unknown>;
-      aggregated.queryCount += (m['queryCount'] as number) || 0;
-      aggregated.errorCount += (m['errorCount'] as number) || 0;
-      totalQueryTime += (m['totalQueryTime'] as number) || 0;
+    for (const sample of samples) {
+      addQueryCounters(aggregated, sample);
+      addQueryCounters(aggregated.healthQueries, sample.healthQueries);
     }
 
     if (aggregated.queryCount > 0) {
-      aggregated.averageQueryTime = totalQueryTime / aggregated.queryCount;
+      aggregated.averageQueryTime = aggregated.totalQueryTime / aggregated.queryCount;
     }
 
     return aggregated;
@@ -146,7 +148,7 @@ export class DatabaseHealthIndicator {
 
   async kyseraHealthCheck(name?: string): Promise<HealthCheckResult> {
     const db = await this.manager.getConnection(name);
-    return checkDatabaseHealth(db);
+    return runHealthQuery(() => checkDatabaseHealth(db));
   }
 
   async getCircuitBreakerState(name?: string): Promise<

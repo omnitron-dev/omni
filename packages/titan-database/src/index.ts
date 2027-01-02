@@ -170,6 +170,8 @@ export type {
   MigrationHealthStatus,
   TransactionHealthStatus,
   DatabaseMetrics,
+  DatabaseQueryCounters,
+  DatabaseQueryMetrics,
   PaginationOptions,
   PaginatedResult,
   CursorOptions as CursorPaginationOptions,

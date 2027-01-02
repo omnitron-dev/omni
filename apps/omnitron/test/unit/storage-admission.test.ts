@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,7 @@ import { reservedHostBytes, StorageAdmission, storageBudget } from '../../src/in
 
 import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
 import { runStorageBatch } from '../../src/shared/storage-batch.js';
+import { storageTopology } from '../../src/shared/storage-job-policy.js';
 import { volumeChanges } from '../../src/commands/volume-changes.js';
 
 const GiB = 1024 ** 3;
@@ -721,6 +722,247 @@ it('retains the MinIO guard when a later PG reading on the same capacity is lowe
   const plan = storageBudget(snapshot, page(snapshot.id));
   if (!(plan instanceof Map)) throw Error('Missing inventory');
   expect([...plan.values()][0]!.availableBytes).toBe(0);
+});
+
+describe('storage decline guards', () => {
+  const key = { ...scope, id: 'page-1', revision: 0, owner: 'one', version: 'a'.repeat(64) };
+  const receiptDigest = 'b'.repeat(64);
+  const acquire = (snapshot: string) => ({ action: 'acquire' as const, key, snapshot });
+  const release = (snapshot: string, guardId: string) => ({
+    action: 'release' as const, key, snapshot, guardId, result: 'declined-unapproved' as const, receiptDigest,
+  });
+
+  it.each(['declined-unapproved', 'approval-won'] as const)(
+    'recovers both lost replies across SQLite restarts and fences racing reservations (%s)', async result => {
+      const dir = mkdtempSync(join(tmpdir(), 'storage-decline-'));
+      const { collect } = fixture();
+      const handles = new Set<DaemonStateStore>();
+      const open = () => {
+        const store = new DaemonStateStore(createNullLogger(), join(dir, 'node.db'));
+        handles.add(store);
+        return new StorageAdmission(store, collect, () => 'one');
+      };
+      async function close() {
+        for (const store of handles) {
+          await store.dispose();
+          handles.delete(store);
+        }
+      }
+      try {
+        const left = open(), right = open();
+        const sample = await left.observe();
+        const pending = right.reserve({ ...page((await right.observe()).id), jobVersion: key.version, observedSettlement: true });
+        left.guardDecline(acquire(sample.id));
+        expect(await pending).toMatchObject({ state: 'paused_capacity', reason: 'busy' });
+        const pin = right.status(scope).declineGuard;
+        if (!pin) throw Error('Missing decline guard');
+        expect(pin).toEqual({ id: key.id, owner: key.owner, revision: 0, guardId: expect.any(String),
+          topology: storageTopology(sample), versionDigest: createHash('sha256').update(key.version).digest('hex') });
+        expect(right.activity()).toEqual([{ ...scope, batch: key.id, phase: 'reconcile', measuredAt: sample.measuredAt }]);
+        await close();
+        vi.advanceTimersByTime(31_000);
+        const recovered = open(), peer = open();
+        expect(recovered.status(scope)).toEqual({ revision: 0, submitted: false, declineGuard: pin });
+        expect(() => recovered.assertDrained()).toThrow();
+        const snapshot = (await recovered.observe()).id;
+        expect(() => recovered.guardDecline(acquire(snapshot))).toThrow();
+        expect(() => recovered.guardDecline({ ...acquire(snapshot), key: { ...key, id: 'page-2' } })).toThrow();
+        expect(() => recovered.declineReady({ outcome: 'declined-ready', key, snapshot, submitted: false,
+          proof: 'c'.repeat(64) })).toThrow();
+        expect(await peer.reserve({ ...page((await peer.observe()).id), batch: 'page-2' }))
+          .toMatchObject({ state: 'paused_capacity', reason: 'busy' });
+        const unrelated = await peer.reserve({ ...page((await peer.observe()).id), job: 'index' });
+        if (unrelated.state !== 'reserved') throw Error('Unrelated job blocked');
+        peer.settle(unrelated.reservation, 'cancel-unsubmitted');
+        vi.advanceTimersByTime(1);
+        const finish = { ...release((await recovered.observe()).id, pin.guardId), result };
+        const late = peer.reserve(page((await peer.observe()).id));
+        recovered.guardDecline(finish);
+        expect(await late).toMatchObject({ state: 'paused_capacity', reason: 'changed' });
+        await close();
+        const restored = open();
+        expect(restored.status(scope)).toEqual({ revision: 0, submitted: false, lastDeclineGuard: { ...pin, result, receiptDigest } });
+        expect(restored.assertDrained()).toBeUndefined();
+        vi.advanceTimersByTime(1);
+        const fresh = (await restored.observe()).id;
+        expect(() => restored.guardDecline(acquire(fresh))).toThrow();
+        const next = await restored.reserve(page(fresh));
+        expect(next).toMatchObject(result === 'approval-won' ? { state: 'reserved' } : { state: 'paused_capacity', reason: 'changed' });
+      } finally {
+        vi.useRealTimers();
+        await close();
+        rmSync(dir, { recursive: true });
+      }
+    });
+
+  it.each(['declined-unapproved', 'approval-won'] as const)(
+    'fences late ready withdrawals, then allows a fresh one only for a winning approval (%s)', async result => {
+      const { service, open } = fixture();
+      const peer = open();
+      service.guardDecline(acquire((await service.observe()).id));
+      const { guardId } = service.status(scope).declineGuard!;
+      vi.advanceTimersByTime(1);
+      const withdrawal = { outcome: 'declined-ready' as const, key, snapshot: (await peer.observe()).id,
+        submitted: false, proof: 'c'.repeat(64) };
+      service.guardDecline({ ...release((await service.observe()).id, guardId), result });
+      expect(() => peer.declineReady(withdrawal)).toThrow();
+      vi.advanceTimersByTime(1);
+      const fresh = { ...withdrawal, snapshot: (await peer.observe()).id };
+      if (result === 'approval-won') {
+        peer.declineReady(fresh);
+        expect(service.status(scope)).toMatchObject({ revision: 1, declined: key });
+      } else {
+        expect(() => peer.declineReady(fresh)).toThrow();
+        expect(service.status(scope)).toMatchObject({ revision: 0, lastDeclineGuard: { result, guardId } });
+      }
+    });
+
+  it('preserves a winning reservation through expiry and restores its settlement on release', async () => {
+    const { service, open } = fixture();
+    const peer = open();
+    const held = await service.reserve(page((await service.observe()).id));
+    if (held.state !== 'reserved') throw Error('Missing reservation');
+    const demand = acquire((await peer.observe()).id);
+    expect(() => peer.guardDecline(demand)).toThrow();
+    expect(await service.submit(held.reservation)).toMatchObject({ state: 'admitted' });
+    vi.advanceTimersByTime(31_000);
+    const snapshot = (await peer.observe()).id;
+    expect(() => peer.guardDecline(acquire(snapshot))).toThrow();
+    expect(peer.status(scope)).toMatchObject({ submitted: true, outstanding: held.reservation });
+    service.settle(held.reservation, 'committed');
+    vi.advanceTimersByTime(1);
+    const request = acquire((await peer.observe()).id);
+    expect(() => peer.guardDecline({ ...request, key: { ...key, id: 'page-2' } })).toThrow();
+    expect(() => peer.guardDecline({ ...request, key: { ...key, revision: 1 } })).toThrow();
+    const next = { ...key, revision: 1, id: 'page-2' };
+    peer.guardDecline({ ...request, key: next });
+    vi.advanceTimersByTime(1);
+    const close = { ...release((await service.observe()).id, service.status(scope).declineGuard!.guardId), key: next };
+    service.guardDecline(close);
+    service.settle(held.reservation, 'committed');
+    expect(peer.status(scope)).toMatchObject({ revision: 1, submitted: false, lastCommitted: key.id,
+      lastDeclineGuard: { guardId: close.guardId, id: next.id, revision: 1, result: close.result, receiptDigest } });
+  });
+
+  it('rejects stale evidence and altered decisions without mutating a newer pin at the same revision', async () => {
+    let incomplete = true;
+    const { service, wrote, params } = fixture(sample => { if (incomplete) sample.gaps.push('missing'); });
+    const gap = acquire((await service.observe()).id);
+    expect(() => service.guardDecline(gap)).toThrow();
+    incomplete = false;
+    const old = acquire((await service.observe()).id);
+    const request = acquire((await service.observe()).id);
+    expect(() => service.guardDecline(old)).toThrow();
+    for (const change of [{ version: 'a' }, { owner: 'other' }, { revision: -1 }, { job: '' }, { id: '' }, { extra: true }]) {
+      expect(() => service.guardDecline({ ...request, key: { ...key, ...change } })).toThrow();
+    }
+    expect(wrote).not.toHaveBeenCalled();
+    service.guardDecline(request);
+    const pin = service.status(scope).declineGuard!;
+    const early = release((await service.observe()).id, pin.guardId);
+    expect(() => service.guardDecline(early)).toThrow();
+    vi.advanceTimersByTime(1);
+    const obsolete = release((await service.observe()).id, pin.guardId);
+    const close = release((await service.observe()).id, pin.guardId);
+    expect(() => service.guardDecline(obsolete)).toThrow();
+    for (const change of [{ version: 'f'.repeat(64) }, { owner: 'other' }, { revision: 1 }, { id: 'page-2' }, { job: 'other' }]) {
+      expect(() => service.guardDecline({ ...close, key: { ...key, ...change } })).toThrow();
+    }
+    expect(() => service.guardDecline({ ...close, guardId: randomUUID() })).toThrow();
+    expect(() => service.guardDecline({ ...close, receiptDigest: 'bad' })).toThrow();
+    expect(() => service.guardDecline({ ...close, result: 'unknown' as typeof close.result })).toThrow();
+    params.owner = 'other';
+    expect(() => service.guardDecline(close)).toThrow();
+    params.owner = key.owner;
+    vi.advanceTimersByTime(31_000);
+    expect(() => service.guardDecline(close)).toThrow();
+    expect(wrote).toHaveBeenCalledTimes(1);
+    const finished = { ...close, snapshot: (await service.observe()).id };
+    service.guardDecline(finished);
+    vi.advanceTimersByTime(1);
+    const nextKey = { ...key, id: 'page-2' };
+    service.guardDecline({ ...acquire((await service.observe()).id), key: nextKey });
+    vi.advanceTimersByTime(1);
+    const snapshot = (await service.observe()).id;
+    expect(() => service.guardDecline({ ...finished, snapshot })).toThrow();
+    expect(() => service.guardDecline({ ...finished, snapshot, key: nextKey })).toThrow();
+    const nextPin = service.status(scope).declineGuard!;
+    expect(nextPin.guardId).not.toBe(pin.guardId);
+    expect(service.status(scope).lastDeclineGuard?.guardId).toBe(pin.guardId);
+    service.guardDecline({ ...release(snapshot, nextPin.guardId), key: nextKey });
+    expect(service.status(scope).lastDeclineGuard?.guardId).toBe(nextPin.guardId);
+    expect(wrote).toHaveBeenCalledTimes(4);
+  });
+
+  it('allows only a fenced successor on the original topology and keeps the epoch floor across reopen', async () => {
+    const { service, open, params } = fixture();
+    const roots = 'e'.repeat(64), executor = randomUUID(), instance = randomUUID();
+    const original = [instance, executor, 16, roots].join('/');
+    const successor = [randomUUID(), executor, 17, roots].join('/');
+    const intent = { ...key, owner: original };
+    params.owner = original;
+    service.guardDecline({ ...acquire((await service.observe()).id), key: intent });
+    const pin = service.status(scope).declineGuard!;
+    vi.advanceTimersByTime(1);
+    const next = open();
+    const close = async (authority: string) => {
+      params.owner = authority;
+      return { ...release((await next.observe()).id, pin.guardId), key: intent };
+    };
+    const recovery = { successor, fenceDigest: 'f'.repeat(64) };
+    for (const authority of [
+      [randomUUID(), executor, 16, roots].join('/'), [instance, executor, 17, roots].join('/'),
+      [randomUUID(), executor, 17, 'd'.repeat(64)].join('/'), 'standalone',
+    ]) {
+      const input = await close(authority);
+      expect(() => next.guardDecline({ ...input, recovery: { ...recovery, successor: authority } })).toThrow();
+    }
+    const startedAt = params.startedAt;
+    params.startedAt = new Date().toISOString();
+    const moved = await close(successor);
+    expect(() => next.guardDecline({ ...moved, recovery })).toThrow();
+    params.startedAt = startedAt;
+    const finish = await close(successor);
+    expect(() => next.guardDecline(finish)).toThrow();
+    expect(() => next.guardDecline({ ...finish, recovery: { ...recovery, fenceDigest: '' } })).toThrow();
+    expect(next.status(scope).declineGuard).toEqual(pin);
+    next.guardDecline({ ...finish, recovery });
+    expect(next.status(scope).lastDeclineGuard).toEqual({ ...pin, result: finish.result, receiptDigest });
+    vi.advanceTimersByTime(1);
+    const restored = open();
+    params.owner = original;
+    const attempt = acquire((await restored.observe()).id);
+    const other = { ...intent, id: 'page-2' };
+    expect(() => restored.guardDecline({ ...attempt, key: other })).toThrow();
+    expect(await restored.reserve({ ...page(attempt.snapshot), batch: other.id, expectedOwner: original }))
+      .toMatchObject({ state: 'paused_capacity', reason: 'changed', resource: 'owner' });
+    params.owner = successor;
+    restored.guardDecline({ ...acquire((await restored.observe()).id), key: { ...other, owner: successor } });
+    expect(restored.status(scope).declineGuard?.owner).toBe(successor);
+  });
+
+  it('checks the stack gate before both RPC mutations and keeps proofs out of viewer activity', async () => {
+    const { service } = fixture();
+    const rpc = new InfrastructureRpcService(() => null);
+    rpc.setStorageAdmission(service);
+    const gate = vi.fn().mockImplementationOnce(() => { throw Error('fenced'); });
+    rpc.setStackOperationGate(gate);
+    const request = acquire((await rpc.observeStorage()).id);
+    await expect(rpc.guardStorageDecline(request)).rejects.toThrow('fenced');
+    expect(service.status(scope).declineGuard).toBeUndefined();
+    await rpc.guardStorageDecline(request);
+    const pin = service.status(scope).declineGuard!;
+    expect(JSON.stringify(await rpc.storageActivity())).not.toContain(pin.guardId);
+    vi.advanceTimersByTime(1);
+    const finish = release((await rpc.observeStorage()).id, pin.guardId);
+    gate.mockImplementationOnce(() => { throw Error('fenced'); });
+    await expect(rpc.guardStorageDecline(finish)).rejects.toThrow('fenced');
+    expect(service.status(scope).declineGuard).toEqual(pin);
+    await rpc.guardStorageDecline(finish);
+    expect(await rpc.storageActivity()).toEqual([]);
+    expect(gate).toHaveBeenCalledTimes(4);
+    for (const args of gate.mock.calls) expect(args).toEqual([{ project: key.project, stack: key.stack }]);
+  });
 });
 
 describe('storage admission observation waves', () => {

@@ -8,7 +8,7 @@ export {
   openStorageJournal, StorageJournalFullError, type StorageApproval, type StorageUnapprovedDecline, type StorageJournalOptions,
   type StorageJournalCapacity, type StorageDeclineOptions, type StorageRecoveryOptions, type StorageObligation, type TrustedJournal,
 } from './storage-journal.js';
-export type { StorageJobKey, StorageRecovery } from './dto/storage.js';
+export type { StorageDeclineGuard, StorageDeclineGuardRequest, StorageJobKey, StorageRecovery } from './dto/storage.js';
 
 type Owner = Pick<IOmnitronInfraService, 'storageStatus' | 'observeStorage' | 'reserveStorage' | 'submitStorage' | 'settleStorage'>;
 type Outcome = 'committed' | 'rolled-back';

@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type {
   StorageActivity, StorageBatch, StorageDecision, StoragePressure, StorageRecovery, StorageReservation, StorageScope,
+  StorageDeclineGuard, StorageDeclineGuardRequest,
   StorageSettlement, StorageSnapshot, StorageStatus, StorageTicket,
 } from '../shared/dto/storage.js';
 import { storageGrant, storageSuccessor, storageTopology as topology } from '../shared/storage-job-policy.js';
@@ -22,11 +23,18 @@ interface Hold {
 interface Job {
   revision: number;
   hold?: Hold;
+  guard?: { pin: StorageDeclineGuard; acquired: number; previous?: Job['settled'] };
   lastCommitted?: string;
   settled?: { token?: string; batch: string; outcome: StorageSettlement['outcome'];
     recovery?: StorageRecovery; lease?: StorageReservation; declined?: StorageStatus['declined'] };
 }
-interface Ledger { jobs: Record<string, Job>; sampledAfter: number; minimumEpoch?: number }
+type GuardReceipt = NonNullable<StorageStatus['lastDeclineGuard']>;
+interface Ledger {
+  jobs: Record<string, Job>;
+  sampledAfter: number;
+  minimumEpoch?: number;
+  lastGuards?: Record<string, { pin: GuardReceipt; released: number }>;
+}
 type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvUpdateSync'>;
 const key = 'storage.batch.v1';
 const valid = (s: string) => typeof s === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(s);
@@ -40,14 +48,33 @@ function pause(reason: StoragePressure['reason'], resource: string): StoragePres
   return { state: 'paused_capacity', reason, resource };
 }
 
+function validGuard(pin: StorageDeclineGuard): boolean {
+  return !!pin && valid(pin.id) && valid(pin.guardId) && typeof pin.owner === 'string' && !!pin.owner &&
+    Number.isSafeInteger(pin.revision) && pin.revision >= 0 && digest(pin.versionDigest) && digest(pin.topology);
+}
+
 function readLedger(current: Ledger | null): Ledger {
   if (current === null) return { jobs: {}, sampledAfter: 0 };
   if (!current.jobs || typeof current.jobs !== 'object' || Array.isArray(current.jobs) ||
       !Number.isSafeInteger(current.sampledAfter) || current.sampledAfter < 0 ||
       (current.minimumEpoch !== undefined && !bytes(current.minimumEpoch)))
     throw Error('Invalid storage ledger');
+  if (current.lastGuards !== undefined && (!current.lastGuards || typeof current.lastGuards !== 'object' ||
+      Array.isArray(current.lastGuards) || Object.keys(current.lastGuards).length > 1024 ||
+      Object.values(current.lastGuards).some(({ pin: g, released }) => !bytes(released) || !validGuard(g) || !digest(g.receiptDigest) ||
+        (g.result !== 'approval-won' && g.result !== 'declined-unapproved'))))
+    throw Error('Invalid storage decline confirmation');
   for (const [id, record] of Object.entries(current.jobs)) {
     const { hold, revision } = record;
+    // Older readers must reject an in-progress guard, even for an existing
+    // job. Its previous settlement becomes visible again only after release.
+    if (Object.hasOwn(record, 'guard')) {
+      const g = record.guard;
+      if (!g || !validGuard(g.pin) || g.pin.revision !== revision || !bytes(g.acquired) ||
+          Object.hasOwn(record, 'hold') || Object.hasOwn(record, 'settled') ||
+          (revision > 0 && !g.previous)) throw Error('Invalid storage decline guard');
+      continue;
+    }
     if (!Number.isSafeInteger(revision) || revision < 0 || (!hold && !record.settled) ||
       (hold && (!valid(hold.lease.token) || jobKey(hold.lease) !== id || jobKey(hold.request) !== id ||
         hold.request.batch !== hold.lease.batch || hold.request.revision !== revision || hold.lease.revision !== revision ||
@@ -181,7 +208,7 @@ export class StorageAdmission {
     } catch {
       throw Error('Cannot verify storage reservations before owner handoff');
     }
-    if (Object.values(ledger.jobs).some(job => Object.hasOwn(job, 'hold')))
+    if (Object.values(ledger.jobs).some(job => job.guard || Object.hasOwn(job, 'hold')))
       throw Error('Storage reservations must be settled before owner handoff');
   }
 
@@ -205,8 +232,12 @@ export class StorageAdmission {
   }
 
   status(scope: StorageScope) {
-    const job = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true })).jobs[jobKey(scope)];
+    const ledger = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }));
+    const id = jobKey(scope);
+    const job = ledger.jobs[id], last = ledger.lastGuards?.[id]?.pin;
     return {
+      ...(job?.guard && { declineGuard: { ...job.guard.pin } }),
+      ...(last && { lastDeclineGuard: { ...last } }),
       revision: job?.revision ?? 0, submitted: job?.hold?.submitted ?? false,
       ...(job?.lastCommitted && { lastCommitted: job.lastCommitted }),
       ...(job?.hold && { outstanding: job.hold.lease }),
@@ -224,7 +255,14 @@ export class StorageAdmission {
     const view = new Map(this.denied);
     const ledger = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }));
     const active: StorageActivity[] = [];
-    for (const [id, { hold, lastCommitted }] of Object.entries(ledger.jobs)) {
+    for (const [id, { hold, lastCommitted, guard }] of Object.entries(ledger.jobs)) {
+      if (guard) {
+        const [project, stack, job] = JSON.parse(id) as [string, string, string];
+        active.push({ project, stack, job, batch: guard.pin.id, phase: 'reconcile',
+          measuredAt: new Date(guard.acquired).toISOString(), ...(lastCommitted && { lastCommitted }) });
+        view.delete(id);
+        continue;
+      }
       const refusal = view.get(id);
       if (refusal && lastCommitted) view.set(id, { ...refusal, lastCommitted });
       if (!hold) continue;
@@ -300,6 +338,10 @@ export class StorageAdmission {
       const ledger = readLedger(current);
       if ((storageGrant(next.owner)?.epoch ?? 0) < (ledger.minimumEpoch ?? 0)) return deny(pause('changed', 'owner'));
       const prior = ledger.jobs[id];
+      if (prior?.guard) return deny(pause('busy', job));
+      const closed = ledger.lastGuards?.[id];
+      if (closed && ((closed.pin.result === 'declined-unapproved' && closed.pin.id === batch) ||
+          samples.some(s => Date.parse(s.measuredAt) <= closed.released))) return deny(pause('changed', job));
       const hold = prior?.hold;
       const now = Date.now();
       if (Object.values(ledger.jobs).some(j => j.hold && j.hold.topology !== signature))
@@ -343,6 +385,61 @@ export class StorageAdmission {
     return this.record(request, decision, next.measuredAt);
   }
 
+  /** The controller serializes handoff and admission with a trusted scheduler's
+   * local refusal transaction. There is no ticket to submit or expire. */
+  guardDecline(input: StorageDeclineGuardRequest): void {
+    const { action, key: intent, snapshot } = input;
+    const scope = jobKey(intent);
+    const { project, stack, job, owner, revision, version, id } = intent;
+    const invalid = () => Error('Storage decline guard changed');
+    if (!valid(snapshot) || !valid(id) || !digest(version) || typeof owner !== 'string' || !owner ||
+        !Number.isSafeInteger(revision) || revision < 0 ||
+        !isDeepStrictEqual(intent, { project, stack, job, owner, revision, version, id })) throw invalid();
+    const common = { action, key: intent, snapshot };
+    const recovery = action === 'release' ? input.recovery : undefined;
+    const epoch = recovery && storageSuccessor(owner, recovery.successor);
+    if (action === 'acquire') {
+      if (!isDeepStrictEqual(input, common)) throw invalid();
+    } else if (action === 'release') {
+      const { guardId, result, receiptDigest } = input;
+      if (!valid(guardId) || !digest(receiptDigest) || (result !== 'approval-won' && result !== 'declined-unapproved') ||
+          (recovery && (!epoch || !digest(recovery.fenceDigest))) ||
+          !isDeepStrictEqual(input, { ...common, guardId, result, receiptDigest,
+            ...(recovery && { recovery: { successor: recovery.successor, fenceDigest: recovery.fenceDigest } }) })) throw invalid();
+    } else throw invalid();
+    const versionDigest = createHash('sha256').update(version).digest('hex');
+    const authority = recovery?.successor ?? owner;
+    this.db.kvUpdateSync<Ledger>(key, current => {
+      const ledger = readLedger(current);
+      const record = ledger.jobs[scope], prior = ledger.lastGuards?.[scope];
+      const sample = this.recent.get(snapshot);
+      const now = Date.now();
+      if (!sample || sample.id !== this.latest || sample.owner !== authority || this.owner(intent) !== authority ||
+          (storageGrant(authority)?.epoch ?? 0) < (ledger.minimumEpoch ?? 0) ||
+          !fresh(sample, now, Math.max(ledger.sampledAfter, prior?.released ?? 0, record?.guard?.acquired ?? 0)) ||
+          sample.gaps.length || sample.writeVerified !== false || record?.hold || (record?.revision ?? 0) !== revision ||
+          record?.lastCommitted === id || record?.settled?.declined?.id === id) throw invalid();
+      const identity = { owner, id, revision, versionDigest, topology: topology({ ...sample, owner }) };
+      if (action === 'acquire') {
+        const slots = new Set([...Object.keys(ledger.lastGuards ?? {}), ...Object.keys(ledger.jobs), scope]);
+        if (record?.guard || slots.size > 1024 || prior?.pin.id === id) throw invalid();
+        ledger.jobs[scope] = { revision, ...(record?.lastCommitted && { lastCommitted: record.lastCommitted }),
+          guard: { pin: { ...identity, guardId: randomUUID() }, acquired: now,
+            ...(record?.settled && { previous: record.settled }) } };
+      } else {
+        const { guardId, result, receiptDigest } = input;
+        if (!record?.guard || !isDeepStrictEqual(record.guard.pin, { ...identity, guardId })) throw invalid();
+        if (epoch) ledger.minimumEpoch = epoch;
+        (ledger.lastGuards ??= {})[scope] = { pin: { ...record.guard.pin, result, receiptDigest }, released: now };
+        if (record.guard.previous) {
+          record.settled = record.guard.previous;
+          delete record.guard;
+        } else delete ledger.jobs[scope];
+      }
+      return ledger;
+    });
+  }
+
   /** A durable ready -> withdrawn CAS precludes claim, even for an accepted
    * submission. Consume the exact revision also when a late reserve is in flight. */
   declineReady(input: Extract<StorageSettlement, { outcome: 'declined-ready' }>): void {
@@ -358,9 +455,12 @@ export class StorageAdmission {
       const ledger = readLedger(current);
       const record = ledger.jobs[scope], hold = record?.hold;
       const sample = this.recent.get(snapshot);
-      if (!sample || sample.id !== this.latest || sample.owner !== owner || this.owner(intent) !== owner ||
+      const last = ledger.lastGuards?.[scope];
+      if (record?.guard || (last?.pin.result === 'declined-unapproved' && last.pin.id === id) ||
+          !sample || sample.id !== this.latest || sample.owner !== owner || this.owner(intent) !== owner ||
           (storageGrant(owner)?.epoch ?? 0) < (ledger.minimumEpoch ?? 0) ||
-          !fresh(sample, Date.now(), ledger.sampledAfter) || sample.gaps.length || sample.writeVerified !== false ||
+          !fresh(sample, Date.now(), Math.max(ledger.sampledAfter, last?.released ?? 0)) ||
+          sample.gaps.length || sample.writeVerified !== false ||
           (!record && Object.keys(ledger.jobs).length >= 1024) || (record?.revision ?? 0) !== revision ||
           record?.lastCommitted === id || record?.settled?.declined?.id === id ||
           !isDeepStrictEqual(hold?.lease, ticket) || (hold?.submitted ?? false) !== submitted)

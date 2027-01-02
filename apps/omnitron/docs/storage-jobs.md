@@ -224,6 +224,30 @@ Reopen the same journal and reconstruct the exact approval from the
 independent record. First verify the current owner, destination bindings,
 revision and absence of competing obligations or a business receipt.
 
+### Hold the accounting namespace through local commit
+
+Use one `project/stack/job` for all writers sharing a quota and journal.
+The controller serializes that scope. Independent jobs sharing a quota
+need additional application exclusion. Unrelated jobs can continue.
+
+In the trusted scheduler, derive `key = store.unapprovedKey(originalApproval)`.
+This does not write the journal or prove refusal. Under the exclusive
+scheduler lease, durably record the scope, key and original evidence. After
+checking the owner, revision and physical destinations, acquire once.
+
+```ts
+await authority.guardStorageDecline({ action: 'acquire', key, snapshot: checkedSnapshot.id })
+const held = (await authority.storageStatus(scope)).declineGuard
+```
+
+Before writing, check the scope, ID, revision, owner, SHA-256 of the refusal
+version string and topology against the original record. Save the returned
+`guardId`. The guard blocks reservations in that scope and planned handoff.
+It creates no ticket and survives expiry, lost responses and process
+restart. If acquisition is uncertain, read back the exact guard. A missing
+method or inconclusive result leaves the hold in place. The guard does not
+prevent a process crash or replace writer fencing.
+
 ```ts
 // First decision for this ID, after the checks above.
 const decision = store.declineUnapproved(originalApproval)
@@ -256,6 +280,35 @@ and release its local hold once. Never infer a rollback of a submitted
 operation. This local decision cannot advance the controller revision,
 settle a controller ticket or cover a different journal. Keep both
 methods out of application RPC and dependency injection.
+
+Commit the local decision, its evidence and the exact guard identity
+together. If approval won, verify positive approval instead and retain
+the quota for that operation. After independently reading the committed
+decision, use a new checked observation of the same topology and release once.
+
+```ts
+await authority.guardStorageDecline({
+  action: 'release', key, snapshot: checkedAfterCommit.id, guardId,
+  result, // 'declined-unapproved' or 'approval-won'
+  receiptDigest, // SHA-256 of the independent local decision
+})
+```
+
+Confirm `storageStatus(scope).lastDeclineGuard` against every held field,
+the result and receipt digest. After a lost response read this same record.
+Save the matching confirmation before another refusal. The controller
+retains one confirmation per scope. The journal permanently excludes
+refused IDs. Neither guard operation advances the storage revision.
+If a recorded refusal attempt lacks a provable decision, leave the guard
+in place. Never repeat a refusal to repair missing evidence.
+
+After unplanned owner loss, only a controlled successor with a higher
+execution epoch on the original roots can release. First exclude the
+previous writer permanently and verify the original guard, journal outcome,
+application commit and physical destinations. Supply the original key and
+guard ID with `recovery: { successor, fenceDigest }` identifying the retained
+fencing evidence. Earlier controllers reject an active guard. Resolve it
+before downgrade.
 
 ### Inspecting a claim after settlement
 

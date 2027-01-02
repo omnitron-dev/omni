@@ -231,6 +231,12 @@ test('a lost pre-approval decline response is read back without approving, dispa
   const writer = x.open(true, { maxEntries });
   assert.equal(writer.readUnapprovedDecline(reviewedWork), undefined);
   assert.throws(() => writer.declineUnapproved(work));
+  assert.throws(() => writer.unapprovedKey(work));
+  const preview = writer.unapprovedKey(reviewedWork);
+  assert(Object.isFrozen(preview));
+  assert.notEqual(writer.unapprovedKey({ ...reviewedWork,
+    evidence: { ...reviewedWork.evidence, review: hash('new review') } }).version, preview.version);
+  assert.equal(writer.readUnapprovedDecline(reviewedWork), undefined);
   assert.equal(writer.capacity().used, 0);
   writer.declineUnapproved(reviewedWork); // Response lost after COMMIT.
   writer.close();
@@ -239,6 +245,7 @@ test('a lost pre-approval decline response is read back without approving, dispa
   const result: StorageUnapprovedDecline | undefined = store.readUnapprovedDecline(structuredClone(reviewedWork));
   assert(result && Object.isFrozen(result) && Object.isFrozen(result.key));
   const { key } = result;
+  assert.deepEqual(preview, key);
   const approved = fixture(t).open(true).approve(reviewedWork);
   assert.notEqual(key.version, approved.version);
   assert.match(key.version, /^[0-9a-f]{64}$/);

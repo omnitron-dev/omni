@@ -108,7 +108,27 @@ export interface StorageActivity extends StorageScope {
   phase: 'reserved' | 'submitted' | 'reconcile' | 'paused_capacity';
 }
 
+/** A durable exclusion for one accounting namespace. Never a storage ticket. */
+export interface StorageDeclineGuard {
+  id: string;
+  owner: string;
+  revision: number;
+  versionDigest: string;
+  guardId: string;
+  topology: string;
+}
+export interface StorageDeclineCompletion {
+  result: 'declined-unapproved' | 'approval-won';
+  /** Digest of the independently retained application decision. */
+  receiptDigest: string;
+}
+export type StorageDeclineGuardRequest = { key: StorageJobKey; snapshot: string } & (
+  { action: 'acquire' } |
+  ({ action: 'release'; guardId: string; recovery?: { successor: string; fenceDigest: string } } & StorageDeclineCompletion)
+);
 export interface StorageStatus {
+  declineGuard?: StorageDeclineGuard;
+  lastDeclineGuard?: StorageDeclineGuard & StorageDeclineCompletion;
   revision: number;
   lastCommitted?: string;
   outstanding?: StorageReservation;

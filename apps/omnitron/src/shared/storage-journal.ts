@@ -90,6 +90,8 @@ export interface StorageRecoveryOptions extends StorageDeclineOptions {
 export interface TrustedJournal {
   readonly journal: StorageJobJournal;
   approve(input: Readonly<StorageApproval>): StorageJobKey;
+  /** Derive the refusal identity before acquiring the controller guard. No decision is written. */
+  unapprovedKey(input: Readonly<StorageApproval>): Readonly<StorageJobKey>;
   /** Compete with approve for a never-used ID. Requires both evidence digests.
    * The scheduler must guard current ownership and the original journal. */
   declineUnapproved(input: Readonly<StorageApproval>): StorageUnapprovedDecline | undefined;
@@ -795,7 +797,9 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     await authority.settleStorage({ ticket, outcome: 'committed', snapshot: snapshot.id, recovery });
     return confirmed(await authority.storageStatus(scope));
   }
-  return Object.freeze({ journal: Object.freeze(journal), approve, declineUnapproved, readUnapprovedDecline,
+  return Object.freeze({ journal: Object.freeze(journal), approve,
+    unapprovedKey: (input: Readonly<StorageApproval>) => declinedIntent(input).result.key,
+    declineUnapproved, readUnapprovedDecline,
     matchesApproval, readClaim, readObligation,
     declineReady, recoverCommitted, capacity, close });
 }

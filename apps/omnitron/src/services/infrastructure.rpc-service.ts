@@ -83,6 +83,11 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   async storageStatus(scope: StorageScope) { return this.storageOwner().status(scope); }
 
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
+  async guardStorageDecline(input: import('../shared/dto/storage.js').StorageDeclineGuardRequest) {
+    this.storageOwner(input.key).guardDecline(input);
+  }
+
+  @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
   async reserveStorage(input: StorageBatch) { return this.storageOwner(input).reserve(input); }
 
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })

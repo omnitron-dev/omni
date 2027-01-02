@@ -12,6 +12,7 @@ import * as catalog from '../../src/services/kernel-catalog.js';
 import * as retained from '../../src/services/retained-kernel-archive.js';
 import { stageCatalogRuntime } from '../../src/services/kernel-distribution.js';
 import type { RemoteDeployer } from '../../src/services/remote-deployer.service.js';
+import { retentionPurpose } from '../../src/shared/receiver-retention.js';
 
 vi.mock(import('../../src/services/fleet-receiver-inputs.js'), async original => ({ ...await original(), loadReceiver: vi.fn() }));
 const garbage: string[] = [];
@@ -37,7 +38,8 @@ function fixture() {
     receiverArtifact: entry.artifact, activationAuthorized: false }));
   const request = { operation: 'install' as const, inboxId, manifest, review };
   const result = { phase: 'installed', activationAuthorized: false, selected: false, inboxId, receiverArtifact: entry.artifact, review };
-  const input = { q: request, dir, b, descriptor: { entry } } as Awaited<ReturnType<typeof loadReceiver>>;
+  const input = { q: request, dir, b, descriptor: { entry, verifier: { sha256: sha('helper') },
+    manifestSha256: sha('RUNTIME') } } as Awaited<ReturnType<typeof loadReceiver>>;
   checkReceiverReply(input, result);
   vi.mocked(loadReceiver).mockImplementation(async q => ({ ...input, q: receiverRequest.parse(q) }));
   const write = (name: string, value: unknown) => fs.writeFileSync(path.join(dir, name + '.json'), JSON.stringify(value), { mode: 0o600 });
@@ -58,8 +60,79 @@ function fixture() {
   vi.spyOn(catalog, 'resolveKernelBuild').mockResolvedValue({ entry, archive: '/catalog/runtime.tgz' });
   const select = retained.retainedKernelArchive;
   vi.spyOn(retained, 'retainedKernelArchive').mockImplementation((node, build, run) => select(node, build, run, home));
-  return { entry, read, target, file, sender, replies, result, request, write, respond, attached };
+  return { entry, read, target, file, sender, replies, result, request, write, respond, attached, input, stage };
 }
+
+function retiredUpload() {
+  const f = fixture();
+  const { inboxId: prior, manifest: priorManifest, review: priorReview } = f.request;
+  const previous = { inboxId: prior, manifest: priorManifest, review: priorReview, artifact: f.entry.artifact };
+  const inboxId = randomUUID();
+  const dir = path.join(path.dirname(f.input.dir), inboxId);
+  fs.mkdirSync(dir, { mode: 0o700 });
+  const b = { ...f.input.b, inboxId, previous };
+  const entry = { ...f.input.descriptor.entry, commit: 'b'.repeat(40), artifact: sha('next'), archive: sha('next-archive') };
+  const manifest = sha(JSON.stringify(b));
+  const review = sha(JSON.stringify({ schema: 1, kind: 'passive-receiver-install', binding: b, manifest,
+    receiverArtifact: entry.artifact, activationAuthorized: false }));
+  const request = { operation: 'install' as const, inboxId, manifest, review };
+  const result = { ...f.result, inboxId, review, receiverArtifact: entry.artifact, previousArtifact: previous.artifact };
+  const next = { ...f.input, b, dir, q: request, descriptor: { ...f.input.descriptor, entry },
+    previous: { ...previous, dir: f.input.dir, b: f.input.b, descriptor: f.input.descriptor } };
+  checkReceiverReply(next, result);
+  vi.mocked(loadReceiver).mockImplementation(async q => ({
+    ...(q.inboxId === inboxId ? next : f.input), q: receiverRequest.parse(q),
+  }));
+  const records = { manifest: b, attempt: request, 'install-requested': request, verified: { request, result } };
+  for (const [name, data] of Object.entries(records))
+    fs.writeFileSync(path.join(dir, name + '.json'), JSON.stringify(data), { mode: 0o600 });
+  const verifier = f.input.descriptor.verifier.sha256;
+  const purpose = retentionPurpose({ inboxId, review, artifact: entry.artifact, sshFingerprint: b.sshFingerprint,
+    prior: { inboxId: prior, review: priorReview, artifact: f.entry.artifact, archive: f.entry.archive,
+      bytes: f.entry.bytes, verifier, manifest: f.input.descriptor.manifestSha256 } });
+  const proof = { schema: 1, kind: 'passive-receiver-upload-retired', successor: { inboxId, manifest, review },
+    purpose, reply: { ok: true, data: { retired: prior, retained: f.entry.artifact } } };
+  f.write('upload-retired', proof);
+  const helper = f.stage + '/verify-tree';
+  return { ...f, proof, dir, helper, replies: ['/root\n' + f.stage + '\n' + helper, f.replies[1]!, f.stage, verifier + '  ' + helper] };
+}
+
+it('uses the pinned catalog only after confirming the acknowledged retirement and remaining verifier', async () => {
+  const f = retiredUpload();
+  for (const line of [...f.replies, 'absent', f.attached(true), '']) f.read.mockResolvedValueOnce(f.respond(line));
+  await expect(stageCatalogRuntime(f.sender, f.target, f.entry.commit)).resolves.toBe(f.entry.artifact);
+  expect(f.sender.uploadToNode).toHaveBeenCalledTimes(1);
+  expect(f.sender.uploadToNode).toHaveBeenCalledWith(f.target, '/catalog/runtime.tgz', expect.stringContaining(f.entry.archive));
+  expect(f.read.mock.calls[3]![1]).toContain('/usr/bin/find');
+  expect(f.read.mock.calls[4]![1]).toContain(f.helper);
+  expect(f.read.mock.calls.every(([, cmd]) => !cmd.includes(f.file))).toBe(true);
+});
+
+it.each(['purpose', 'reply', 'prior', 'successor', 'changed', 'leftover', 'verifier'])(
+  'stops instead of staging when retirement proof disagrees (%s)', async fault => {
+    const f = retiredUpload();
+    if (fault === 'purpose') f.write('upload-retired', { ...f.proof, purpose: 'unrelated' });
+    if (fault === 'reply') f.write('upload-retired', { ...f.proof, reply: null });
+    if (fault === 'prior') f.write('attempt', { ...f.request, manifest: sha('other') });
+    if (fault === 'successor') fs.unlinkSync(path.join(f.dir, 'verified.json'));
+    if (fault === 'leftover') f.replies[2] = f.file;
+    if (fault === 'verifier') f.replies[3] = sha('other') + '  ' + f.helper;
+    for (const line of f.replies) f.read.mockImplementationOnce(async () => {
+      if (fault === 'changed') f.write('upload-retired', {});
+      return f.respond(line);
+    });
+    await expect(stageCatalogRuntime(f.sender, f.target, f.entry.commit)).rejects.toThrow();
+    expect(f.read).toHaveBeenCalledTimes(['changed', 'verifier'].includes(fault) ? 5 : fault === 'leftover' ? 4 : 1);
+    expect(f.sender.uploadToNode).not.toHaveBeenCalled();
+  });
+
+it('treats an absent archive with no retirement acknowledgement as an error', async () => {
+  const f = fixture();
+  f.read.mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'missing' });
+  await expect(stageCatalogRuntime(f.sender, f.target, f.entry.commit)).rejects.toThrow('Unconfirmed retained');
+  expect(f.read).toHaveBeenCalledTimes(2);
+  expect(f.sender.uploadToNode).not.toHaveBeenCalled();
+});
 
 it('reuses a complete passive installation through a read-only descriptor, with no upload or removal', async () => {
   const f = fixture();

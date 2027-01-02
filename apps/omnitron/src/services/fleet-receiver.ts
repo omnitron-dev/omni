@@ -7,9 +7,9 @@ import type { FleetReceiverReceipt, StageFenceRecipient } from '../shared/dto/no
 import { shellEscape } from '../shared/shell-escape.js';
 import { adminStageCommand, stageFenceRecipient } from './legacy-stage-fence.js';
 import { archiveTiming, fleetTransitionTiming } from '../shared/fleet-transition-timing.js';
-import { receiverRetention, retentionPurpose } from '../shared/receiver-retention.js';
+import { receiverRetention, retentionPurpose, type ReceiverRetention } from '../shared/receiver-retention.js';
 import { recordDelivery, sha } from './fleet-delivery-inputs.js';
-import { loadReceiver, type ReceiverRequest } from './fleet-receiver-inputs.js';
+import { loadReceiver, receiverRequest, type ReceiverRequest } from './fleet-receiver-inputs.js';
 import { RuntimeCopyRefused } from '../shared/runtime-space.js';
 import { completionDigest, completionPurpose, completionReceipt, decodeCompletion, encodeCompletion, receiverCompletionRequest,
   type ReceiverCompletionCommand, type ReceiverCompletionRequest } from '../shared/dto/receiver-completion.js';
@@ -105,6 +105,45 @@ export async function verifiedReceiver(request: { inboxId: string; manifest: str
   return { recipient: { nodeId, sshFingerprint, endpointSha256 }, entry: input.descriptor.entry };
 }
 
+const retirement = 'upload-retired.json';
+function retentionCommand({ previous, b }: Input, result: FleetReceiverReceipt) {
+  return previous && present(previous.dir, 'verified.json')
+    ? receiverRetention.parse({ inboxId: b.inboxId, review: result.review, artifact: result.receiverArtifact,
+      sshFingerprint: b.sshFingerprint, prior: { inboxId: previous.inboxId, review: previous.review,
+        artifact: previous.artifact, archive: previous.descriptor.entry.archive, bytes: previous.descriptor.entry.bytes,
+        verifier: previous.descriptor.verifier.sha256, manifest: previous.descriptor.manifestSha256 } }) : undefined;
+}
+
+function retirementReceipt(manifest: string, command: ReceiverRetention) {
+  const { inboxId, review, prior } = command;
+  return { schema: 1, kind: 'passive-receiver-upload-retired', successor: { inboxId, manifest, review },
+    purpose: retentionPurpose(command), reply: { ok: true, data: { retired: prior.inboxId, retained: prior.artifact } } };
+}
+
+// A retired upload is not an absent install. Authenticate both ordinary
+// receipts and the exact command acknowledged under their shared node lease.
+export async function receiverUploadRetirement(request: { inboxId: string; manifest: string; review: string },
+  artifact: string, home: string) {
+  const { inboxId } = receiverRequest.parse({ ...request, operation: 'inspect' });
+  const dir = path.join(home, 'system-receiver-inputs', inboxId);
+  if (!present(dir, retirement)) return undefined;
+  const read = () => readOwnedServiceBytes(path.join(dir, retirement), process.getuid!(), 4096, true);
+  const proof = read();
+  const next = await loadReceiver({ ...JSON.parse(proof.toString()).successor, operation: 'inspect' }, home);
+  const result = receipt(next);
+  const command = retentionCommand(next, result);
+  if (!command || next.previous?.dir !== dir || !isDeepStrictEqual(next.b.previous, { ...request, artifact }) ||
+      !proof.equals(bytes(retirementReceipt(next.q.manifest, command)))) throw Error('Different receiver upload retirement');
+  const confirm = () => {
+    verifyPrevious(next);
+    verifyInstallation(next.dir, { ...next.q, operation: 'install' }, result);
+    if (!present(dir, 'verified.json') || !present(next.dir, 'verified.json') || !proof.equals(read()))
+      throw Error('Unconfirmed receiver upload retirement');
+  };
+  confirm();
+  return { verifier: command.prior.verifier, confirm };
+}
+
 export function checkReceiverReply(input: Input, reply: unknown) {
   const expected = receipt(input);
   if (!isDeepStrictEqual(reply, expected)) throw Error('Wrong receiver acknowledgement');
@@ -140,11 +179,7 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
     if (q.operation === 'inspect') checkAttempt(dir, install, !!b.previous);
     step = 'node lease';
     const previous = input.previous;
-    const retire = q.operation === 'install' && previous && present(previous.dir, 'verified.json')
-      ? receiverRetention.parse({ inboxId: b.inboxId, review: result.review, artifact: result.receiverArtifact,
-        sshFingerprint: b.sshFingerprint, prior: { inboxId: previous.inboxId, review: previous.review,
-          artifact: previous.artifact, archive: previous.descriptor.entry.archive, bytes: previous.descriptor.entry.bytes,
-          verifier: previous.descriptor.verifier.sha256, manifest: previous.descriptor.manifestSha256 } }) : undefined;
+    const retire = q.operation === 'install' ? retentionCommand(input, result) : undefined;
     const purpose = retire ? retentionPurpose(retire) : 'passive receiver ' + b.inboxId;
     await confirm();
     const inspected = await deployer.underLease(target, purpose, async () => {
@@ -229,9 +264,16 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
           const payload = bytes(retire).toString('base64url');
           const command = adminStageCommand(retire.artifact, 'receiver-retention --request ' + payload);
           const reply = await deployer.readReceiverOutput(target, command, fleetTransitionTiming.inspection);
-          const retired = reply.code === 0 && !reply.stderr && isDeepStrictEqual(JSON.parse(reply.stdout),
-            { ok: true, data: { retired: retire.prior.inboxId, retained: retire.prior.artifact } });
-          retention = retired ? 'prior-upload-retired' : 'prior-upload-unconfirmed';
+          const proof = retirementReceipt(q.manifest, retire);
+          if (reply.code !== 0 || reply.stderr || !isDeepStrictEqual(JSON.parse(reply.stdout), proof.reply))
+            throw Error('Unexpected receiver retention acknowledgement');
+          await confirm();
+          await deployer.confirmLease(target, 'confirm receiver upload retirement');
+          verifyPrevious(input);
+          verifyInstallation(dir, install, result);
+          if (!present(previous!.dir, 'verified.json') || !present(dir, 'verified.json')) throw Error('Missing ordinary installation');
+          recordDelivery(previous!.dir, retirement, bytes(proof));
+          retention = 'prior-upload-retired';
         } catch { retention = 'prior-upload-unconfirmed'; }
       }
       return undefined;

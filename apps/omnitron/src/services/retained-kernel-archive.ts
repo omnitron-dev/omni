@@ -6,7 +6,7 @@ import { inboxIdPattern } from '../commands/system-delivery-site.js';
 import { OMNITRON_HOME } from '../config/defaults.js';
 import type { KernelCatalogEntry } from '../shared/dto/kernel-catalog.js';
 import { shellEscape } from '../shared/shell-escape.js';
-import { verifiedReceiver } from './fleet-receiver.js';
+import { receiverUploadRetirement, verifiedReceiver } from './fleet-receiver.js';
 import { stageFenceRecipient } from './legacy-stage-fence.js';
 import type { DeployTarget } from './remote-deployer.service.js';
 
@@ -55,8 +55,9 @@ export async function retainedKernelArchive(target: DeployTarget, entry: KernelC
   if (!isDeepStrictEqual(installed.recipient, recipient) || !isDeepStrictEqual(installed.entry, entry))
     throw Error('Passive receiver differs from the registered kernel or recipient');
 
+  const retirement = await receiverUploadRetirement(receipt, entry.artifact, home);
   const dir = '/root/.omnitron-receiver-' + receipt.inboxId;
-  const file = dir + '/runtime.tgz';
+  const file = dir + (retirement ? '/verify-tree' : '/runtime.tgz');
   const expect = async (output: string, ...argv: string[]) => {
     const result = await read(['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LC_ALL=C', ...argv].map(shellEscape).join(' '));
     if (result.code !== 0 || result.stderr !== '' || (result.stdout !== output && result.stdout !== output + '\n'))
@@ -64,6 +65,15 @@ export async function retainedKernelArchive(target: DeployTarget, entry: KernelC
   };
   await expect(['/root', dir, file].join('\n'), '/usr/bin/realpath', '-e', '--', '/root', dir, file);
   await expect('0:0:700:directory\n0:0:700:directory', '/usr/bin/stat', '-c', '%u:%g:%a:%F', '--', '/root', dir);
+  if (retirement) {
+    // A successful retirement leaves precisely the pinned verifier. In
+    // depth-first order the first non-match must be the parent itself.
+    await expect(dir, '/usr/bin/find', dir, '-depth', '-maxdepth', '1', '-name', 'verify-tree', '-type', 'f',
+      '-uid', '0', '-gid', '0', '-links', '1', '-perm', '0500', '-size', '-1048577c', '-o', '-print', '-quit');
+    await expect(retirement.verifier + '  ' + file, '/usr/bin/sha256sum', '--', file);
+    retirement.confirm();
+    return undefined; // Normal catalog transfer. Never replay a receiver install.
+  }
   await expect('0:0:600:regular file:1:' + entry.bytes, '/usr/bin/stat', '-c', '%u:%g:%a:%F:%h:%s', '--', file);
   await expect(entry.archive + '  ' + file, '/usr/bin/sha256sum', '--', file);
   return file;

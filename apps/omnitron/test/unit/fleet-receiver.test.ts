@@ -11,6 +11,7 @@ import { completionReceipt, decodeCompletion, type ReceiverCompletionRequest } f
 import { loadReceiver, receiverRequest, type ReceiverRequest } from '../../src/services/fleet-receiver-inputs.js';
 import { sha } from '../../src/services/fleet-delivery-inputs.js';
 import { stageFenceRecipient } from '../../src/services/legacy-stage-fence.js';
+import { retentionPurpose } from '../../src/shared/receiver-retention.js';
 
 vi.mock('../../src/services/fleet-receiver-inputs.js', async load => ({
   ...await load<typeof import('../../src/services/fleet-receiver-inputs.js')>(), loadReceiver: vi.fn(),
@@ -709,7 +710,7 @@ it('requires both trees after a lost reply, then records one exact acceptance us
   expect(f.uploads).toHaveLength(2);
 });
 
-it.each(['success', 'lost', 'lost-audit', 'slow', 'old', 'refusal', 'drift'])('retires the prior upload only on affirmative install (%s)', async mode => {
+it.each(['success', 'lost', 'lost-audit', 'lost-lease', 'lost-proof', 'slow', 'old', 'refusal', 'drift'])('retires the prior upload only on affirmative install (%s)', async mode => {
   const f = await extension();
   const { review } = await f.send('review');
   const calls: string[] = [];
@@ -723,9 +724,10 @@ it.each(['success', 'lost', 'lost-audit', 'slow', 'old', 'refusal', 'drift'])('r
     if (cmd.includes(' service receiver-retention --request ')) {
       calls.push(cmd);
       expect(fs.existsSync(path.join(f.dir, 'verified.json'))).toBe(true);
-      if (mode.startsWith('lost')) throw Error('disconnect');
+      if (mode === 'lost-lease') f.confirmLease.mockRejectedValueOnce(Error('lease expired'));
+      else if (mode === 'lost' || mode === 'lost-audit') throw Error('disconnect');
       return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, data: {
-        retired: f.pin.inboxId, retained: f.pin.artifact,
+        retired: f.pin.inboxId, retained: mode === 'lost-proof' ? f.input.descriptor.entry.artifact : f.pin.artifact,
       } }) };
     }
     const result = await original(target, cmd, timeout);
@@ -751,10 +753,19 @@ it.each(['success', 'lost', 'lost-audit', 'slow', 'old', 'refusal', 'drift'])('r
     await expect(f.send('inspect', review)).resolves.toMatchObject({ phase: 'installed' });
   }
   expect(f.install).toHaveBeenCalledOnce();
-  expect(calls).toHaveLength(['success', 'lost', 'lost-audit'].includes(mode) ? 1 : 0);
+  expect(calls).toHaveLength(mode === 'success' || mode.startsWith('lost') ? 1 : 0);
+  const proof = path.join(f.previous.dir, 'upload-retired.json');
+  expect(fs.existsSync(proof)).toBe(mode === 'success');
   if (calls.length) {
     const q = JSON.parse(Buffer.from(calls[0]!.split('--request ')[1]!, 'base64url').toString());
     expect(q).toMatchObject({ inboxId: f.b.inboxId, review, artifact: f.input.descriptor.entry.artifact,
       prior: { inboxId: f.pin.inboxId, review: f.pin.review, artifact: f.pin.artifact } });
+    if (mode === 'success') {
+      expect(fs.statSync(proof).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(fs.readFileSync(proof, 'utf8'))).toEqual({
+        schema: 1, kind: 'passive-receiver-upload-retired', successor: { inboxId: f.b.inboxId, manifest: f.input.q.manifest, review },
+        purpose: retentionPurpose(q), reply: { ok: true, data: { retired: f.pin.inboxId, retained: f.pin.artifact } },
+      });
+    }
   }
 });

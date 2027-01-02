@@ -79,7 +79,29 @@ export interface StorageRecovery extends StorageJobKey {
   outcome: 'committed';
   successor: string;
   fenceDigest: string;
+  /** Required when the scheduler assigned an exclusive receiver session. */
+  permitDigest?: string;
 }
+/** Persist before requesting the assignment. Raw session identifiers stay at the receiver. */
+export interface StorageRecoveryPermit {
+  key: StorageJobKey;
+  proofSha256: string;
+  review: string;
+  effectDigest: string;
+  sessionDigest: string;
+  successor: string;
+  snapshotId: string;
+  measuredAt: string;
+  expiresAt: string;
+  permitId: string;
+}
+export type StorageRecoveryGuardRequest =
+  | { action: 'acquire'; permit: StorageRecoveryPermit }
+  | { action: 'release'; permit: StorageRecoveryPermit; recovery: StorageRecovery; snapshot: string };
+export type StorageRecoveryReceipt = { permit: StorageRecoveryPermit; digest: string } & (
+  | { state: 'assigned' }
+  | { state: 'settled' | 'released'; recovery: StorageRecovery }
+);
 export type StorageSettlement = {
   ticket: StorageTicket;
   outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted';
@@ -141,6 +163,9 @@ export type StorageDeclineGuardRequest = { key: StorageJobKey; snapshot: string;
   ({ action: 'release'; guardId: string; recovery?: { successor: string; fenceDigest: string } } & StorageDeclineCompletion)
 );
 export interface StorageStatus {
+  recoveryPermitDigest?: string;
+  /** Owner commit boundary. A new observation for settlement must be strictly later. */
+  recoveryAcquiredMs?: number;
   /** Private projection in observation order, one amount per distinct capacity. */
   headroom?: { snapshot: string; checkedAt: string; digest: string; heldBytes: number[] };
   /** Only for a declineId query. This observation floor can advance after release. */

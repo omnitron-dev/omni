@@ -4,9 +4,9 @@ import { createHash, createHmac } from 'node:crypto';
 import fs, { closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
-import { checkPolicy, identifier as id, positive as validSize, roleOf, storageSuccessor, storageTopology, storageUuid } from './storage-job-policy.js';
+import { checkPolicy, identifier as id, positive as validSize, roleOf, storageRecoveryDigest, storageSuccessor, storageTopology, storageUuid } from './storage-job-policy.js';
 import type { IOmnitronInfraService } from './dto/services.js';
-import type { StorageDeclineRelease, StorageRecovery, StorageStatus } from './dto/storage.js';
+import type { StorageDeclineRelease, StorageRecovery, StorageRecoveryPermit, StorageStatus } from './dto/storage.js';
 import type {
   StorageJobEntry,
   StorageJobJournal,
@@ -87,6 +87,8 @@ export interface StorageDeclineOptions {
  * the old writer. Read the independent fence by the original business key. */
 export interface StorageRecoveryOptions extends Omit<StorageDeclineOptions, 'release'> {
   successor: string;
+  /** Original, independently persisted assignment for a replacement receiver session. */
+  permit?: StorageRecoveryPermit;
   readFence(key: Readonly<StorageJobKey>): Promise<StorageRecovery | undefined>;
 }
 export interface TrustedJournal {
@@ -790,21 +792,33 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     return readConfirmation();
   }
 
-  async function recoverCommitted({ authority, successor, approval, readFence, key: input }: StorageRecoveryOptions): Promise<boolean> {
+  async function recoverCommitted({ authority, successor, approval, readFence, key: input, permit }: StorageRecoveryOptions): Promise<boolean> {
     const key = verifiedKey(input);
     if (!key || !storageSuccessor(owner, successor) || !matchesApproval(approval, key)) return false;
+    const permitDigest = permit === undefined ? undefined : storageRecoveryDigest(permit);
+    if (permit !== undefined && (!permitDigest || !same(permit.key, key) || permit.successor !== successor ||
+        !same(approval.evidence, { proofSha256: permit.proofSha256, review: permit.review }))) return false;
+    const measured = permit && Date.parse(permit.measuredAt);
+    const expires = permit && Date.parse(permit.expiresAt);
+    const acquisitionSample = permit?.snapshotId;
     const scope = { project, stack, job };
     const evidence = Object.freeze({ ...key, outcome: 'committed' as const });
     const recovery = structuredClone(await readFence(key));
     if (!recovery || !sha(recovery.fenceDigest) ||
-        !same(recovery, { ...evidence, successor, fenceDigest: recovery.fenceDigest }) ||
+        !same(recovery, { ...evidence, successor, fenceDigest: recovery.fenceDigest,
+          ...(permitDigest && { permitDigest }) }) ||
         !same(await receipt(key), evidence)) return false;
 
     const current = structuredClone(await authority.storageStatus(scope));
     const ticket = current.outstanding;
+    // The request can spend time in transit. Comparing with measuredAt
+    // alone can burn the journal CAS on a sample older than the guard.
+    const assignedAt = current.recoveryAcquiredMs;
+    if (current.recoveryPermitDigest !== permitDigest || (permitDigest === undefined ? assignedAt !== undefined :
+        assignedAt === undefined || !validSize(assignedAt) || assignedAt < measured! || assignedAt >= expires!)) return false;
     const confirmed = (status: typeof current) => status.revision === key.revision + 1 &&
       released(status) && status.declined === undefined && status.lastCommitted === key.id &&
-      same(status.recovered, recovery);
+      status.recoveryPermitDigest === permitDigest && status.recoveryAcquiredMs === assignedAt && same(status.recovered, recovery);
     const first = await observe(authority, successor, current);
     if (!first) return false;
     if (!ticket) return confirmed(current) && transaction(false, () => read(key.id).row?.settling === 'recovery') &&
@@ -821,7 +835,8 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     if (!same(await readFence(key), recovery) || !same(await receipt(key), evidence) ||
         !matchesApproval(approval, key) || !same(await authority.storageStatus(scope), current)) return false;
     const snapshot = await observe(authority, successor, current);
-    if (!snapshot || snapshot.id === first.id || !(Date.parse(snapshot.measuredAt) > Date.parse(ticket.expiresAt)) ||
+    if (!snapshot || snapshot.id === first.id || snapshot.id === acquisitionSample ||
+        !(Date.parse(snapshot.measuredAt) > Math.max(assignedAt ?? 0, Date.parse(ticket.expiresAt))) ||
         !update(key, r => {
           if (r.settling === 'recovery' || r.expires !== ticket.expiresAt || !r.dispatched || r.outcome !== 'committed') return false;
           r.settling = 'recovery';

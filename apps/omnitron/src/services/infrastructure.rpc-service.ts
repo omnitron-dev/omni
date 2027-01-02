@@ -88,6 +88,16 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   }
 
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
+  async guardStorageRecovery(input: import('../shared/dto/storage.js').StorageRecoveryGuardRequest) {
+    this.storageOwner(input.permit.key).guardRecovery(input);
+  }
+
+  @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
+  async readStorageRecovery(permit: import('../shared/dto/storage.js').StorageRecoveryPermit) {
+    return this.storageOwner().readRecovery(permit);
+  }
+
+  @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
   async reserveStorage(input: StorageBatch) { return this.storageOwner(input).reserve(input); }
 
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })

@@ -5,11 +5,13 @@ import { join } from 'node:path';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
-import type { StorageBatch, StorageSnapshot, VolumeUse } from '../../src/shared/dto/storage.js';
+import type { StorageBatch, StorageRecoveryPermit, StorageSnapshot, VolumeUse } from '../../src/shared/dto/storage.js';
 import { reservedHostBytes, StorageAdmission, storageBudget } from '../../src/infrastructure/storage-admission.js';
 
 import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
-import { bindStorageJob, readStorageHeadroom, runStorageBatch, storageTopology } from '../../src/shared/storage-batch.js';
+import {
+  bindStorageJob, readStorageHeadroom, runStorageBatch, storageRecoveryDigest, storageTopology,
+} from '../../src/shared/storage-batch.js';
 import { volumeChanges } from '../../src/commands/volume-changes.js';
 
 const GiB = 1024 ** 3;
@@ -906,6 +908,183 @@ it('retains the MinIO guard when a later PG reading on the same capacity is lowe
   const plan = storageBudget(snapshot, page(snapshot.id));
   if (!(plan instanceof Map)) throw Error('Missing inventory');
   expect([...plan.values()][0]!.availableBytes).toBe(0);
+});
+
+describe('exclusive recovery of a submitted storage job', () => {
+  const roots = 'e'.repeat(64);
+  const grant = (epoch: number) => [randomUUID(), randomUUID(), epoch, roots].join('/');
+
+  async function submitted(service: StorageAdmission, params: { owner: string }) {
+    const owner = grant(16), successor = grant(17);
+    params.owner = owner;
+    const key = { ...scope, owner, revision: 0, id: 'page-1', version: 'c'.repeat(64) };
+    const reserved = await service.reserve({ ...page((await service.observe()).id), expectedOwner: owner,
+      observedSettlement: true, jobVersion: key.version });
+    if (reserved.state !== 'reserved') throw Error('Missing reservation');
+    const ticket = reserved.reservation;
+    expect((await service.submit(ticket)).state).toBe('admitted');
+    params.owner = successor;
+    vi.advanceTimersByTime(Date.parse(ticket.expiresAt) - Date.now());
+    const assignment = (sample: StorageSnapshot): StorageRecoveryPermit => ({
+      key, successor, permitId: randomUUID(), snapshotId: sample.id, measuredAt: sample.measuredAt, expiresAt: sample.expiresAt,
+      proofSha256: '1'.repeat(64), review: '2'.repeat(64), effectDigest: '3'.repeat(64), sessionDigest: '4'.repeat(64),
+    });
+    const proof = { ...key, outcome: 'committed' as const, successor, fenceDigest: '5'.repeat(64) };
+    return { key, successor, ticket, assignment, proof };
+  }
+
+  it('binds one exact permit to the submitted version, fresh successor observation and recipient session', async () => {
+    const { service, params, open, wrote } = fixture();
+    const { key, ticket, assignment, proof } = await submitted(service, params);
+    const boundary = assignment(await service.observe());
+    vi.advanceTimersByTime(1);
+    const acquire = (permit: StorageRecoveryPermit) => service.guardRecovery({ action: 'acquire', permit });
+    expect(() => acquire(boundary)).toThrow();
+    const original = params.startedAt;
+    params.startedAt = new Date().toISOString();
+    const moved = assignment(await service.observe());
+    expect(() => acquire(moved)).toThrow();
+    params.startedAt = original;
+    const stale = assignment(await service.observe());
+    const permit = assignment(await service.observe());
+    expect(() => acquire(stale)).toThrow();
+    for (const patch of [
+      { permitId: 'invalid' }, { sessionDigest: '' }, { review: 'x'.repeat(64) }, { effectDigest: '' }, { proofSha256: '' },
+      { measuredAt: boundary.measuredAt }, { expiresAt: boundary.expiresAt }, { successor: grant(18) },
+      { key: { ...key, id: 'other' } }, { key: { ...key, version: 'a'.repeat(64) } }, { key: { ...key, revision: 1 } },
+    ]) expect(() => acquire({ ...permit, ...patch })).toThrow();
+    expect(wrote).toHaveBeenCalledTimes(2);
+    expect(service.readRecovery(permit)).toBeUndefined();
+    const permitDigest = storageRecoveryDigest(permit)!;
+    expect(permitDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(() => service.settle(ticket, 'committed', permit.snapshotId, { ...proof, permitDigest })).toThrow();
+    acquire(permit);
+    const receipt = service.readRecovery(permit)!;
+    expect(receipt).toEqual({ permit, digest: permitDigest, state: 'assigned' });
+    expect(service.status(scope).recoveryPermitDigest).toBe(receipt.digest);
+    for (const patch of [
+      { permitId: randomUUID() }, { sessionDigest: 'd'.repeat(64) }, { successor: grant(18) }, { snapshotId: randomUUID() },
+      { proofSha256: 'd'.repeat(64) }, { review: 'd'.repeat(64) }, { effectDigest: 'd'.repeat(64) },
+      { key: { ...key, version: 'd'.repeat(64) } },
+    ]) {
+      const other = { ...permit, ...patch };
+      expect(storageRecoveryDigest(other)).not.toBe(receipt.digest);
+      expect(service.readRecovery(other)).toBeUndefined();
+    }
+    const recovery = { ...proof, permitDigest: receipt.digest };
+    expect(() => service.settle(ticket, 'committed', permit.snapshotId, recovery)).toThrow();
+    vi.advanceTimersByTime(1);
+    const fresh = await service.observe();
+    expect(() => service.settle(ticket, 'committed', fresh.id, proof)).toThrow();
+    expect(() => service.settle(ticket, 'committed', fresh.id, { ...proof, permitDigest: 'f'.repeat(64) })).toThrow();
+    expect(() => service.guardRecovery({ action: 'release', permit, recovery, snapshot: fresh.id })).toThrow();
+    params.owner = grant(18);
+    const changed = assignment(await service.observe());
+    expect(() => acquire({ ...changed, successor: params.owner })).toThrow();
+    expect(() => service.settle(ticket, 'committed', changed.snapshotId, { ...recovery, successor: params.owner })).toThrow();
+    expect(open().status(scope).outstanding).toEqual(ticket);
+    expect(wrote).toHaveBeenCalledTimes(3);
+  });
+
+  it('retains one assignment and the exact release through lost replies, SQLite reopen and a later reservation', async () => {
+    const { params, collect } = fixture();
+    const dir = mkdtempSync(join(tmpdir(), 'storage-recovery-'));
+    const stores = new Set<DaemonStateStore>();
+    const open = () => {
+      const db = new DaemonStateStore(createNullLogger(), join(dir, 'node.db'));
+      stores.add(db);
+      return new StorageAdmission(db, collect, () => params.owner);
+    };
+    const close = async () => {
+      for (const db of stores) await db.dispose();
+      stores.clear();
+    };
+    try {
+      const first = open(), peer = open();
+      const { ticket, assignment, proof, successor } = await submitted(first, params);
+      vi.advanceTimersByTime(1);
+      const permit = assignment(await first.observe());
+      const rival = { ...assignment(await peer.observe()), sessionDigest: 'f'.repeat(64) };
+      first.guardRecovery({ action: 'acquire', permit });
+      await close(); // The scheduler did not receive the assignment reply.
+      const restored = open();
+      const assigned = restored.readRecovery(permit)!;
+      expect(assigned.state).toBe('assigned');
+      expect(restored.readRecovery(rival)).toBeUndefined();
+      expect(() => restored.assertDrained()).toThrow();
+      vi.advanceTimersByTime(1);
+      const other = open();
+      const competing = { ...assignment(await other.observe()), sessionDigest: rival.sessionDigest };
+      expect(() => other.guardRecovery({ action: 'acquire', permit: competing })).toThrow();
+      const recovery = { ...proof, permitDigest: assigned.digest };
+      restored.settle(ticket, 'committed', (await restored.observe()).id, recovery);
+      await close(); // A lost settlement response is resolved by reading only.
+      const settled = open();
+      expect(settled.readRecovery(permit)).toEqual({ ...assigned, state: 'settled', recovery });
+      expect(settled.status(scope)).toMatchObject({ revision: 1, recovered: recovery, recoveryPermitDigest: assigned.digest });
+      expect(() => settled.assertDrained()).toThrow();
+      vi.advanceTimersByTime(31_000);
+      const next = async (service: StorageAdmission) => service.reserve({
+        ...page((await service.observe()).id), expectedOwner: successor, revision: 1, batch: 'page-2',
+      });
+      expect(await next(settled)).toMatchObject({ state: 'paused_capacity', reason: 'busy' });
+      const finish = { action: 'release' as const, permit, recovery, snapshot: (await settled.observe()).id };
+      expect(() => settled.guardRecovery({ ...finish, recovery: { ...recovery, fenceDigest: 'b'.repeat(64) } })).toThrow();
+      expect(() => settled.guardRecovery({ ...finish, permit: { ...permit, sessionDigest: rival.sessionDigest } })).toThrow();
+      expect(() => settled.assertDrained()).toThrow();
+      settled.guardRecovery(finish);
+      await close(); // Resolve a lost release response after the acquisition observation has expired.
+      const final = open();
+      const released = { ...assigned, state: 'released', recovery };
+      expect(final.readRecovery(permit)).toEqual(released);
+      expect(final.status(scope).recoveryPermitDigest).toBeUndefined();
+      final.assertDrained();
+      vi.advanceTimersByTime(1);
+      expect((await next(final)).state).toBe('reserved');
+      expect(final.readRecovery(permit)).toEqual(released);
+      expect(final.readRecovery(rival)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      await close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('gates both control-plane mutations, keeps readback passive and excludes private evidence from activity', async () => {
+    const { service, params, wrote } = fixture();
+    const { ticket, assignment, proof } = await submitted(service, params);
+    const rpc = new InfrastructureRpcService(() => null);
+    rpc.setStorageAdmission(service);
+    const gate = vi.fn();
+    rpc.setStackOperationGate(gate);
+    vi.advanceTimersByTime(1);
+    const permit = assignment(await rpc.observeStorage());
+    const acquire = { action: 'acquire' as const, permit };
+    const deny = () => { throw Error('fenced'); };
+    gate.mockImplementationOnce(deny);
+    await expect(rpc.guardStorageRecovery(acquire)).rejects.toThrow('fenced');
+    expect(await rpc.readStorageRecovery(permit)).toBeUndefined();
+    await rpc.guardStorageRecovery(acquire);
+    const assigned = (await rpc.readStorageRecovery(permit))!;
+    expect(assigned.state).toBe('assigned');
+    expect(wrote).toHaveBeenCalledTimes(3);
+    const activity = JSON.stringify(await rpc.storageActivity());
+    for (const pin of [permit.permitId, permit.sessionDigest, permit.proofSha256, permit.review, permit.effectDigest, assigned.digest])
+      expect(activity).not.toContain(pin);
+    vi.advanceTimersByTime(1);
+    const recovery = { ...proof, permitDigest: assigned.digest };
+    await rpc.settleStorage({ ticket, outcome: 'committed', snapshot: (await rpc.observeStorage()).id, recovery });
+    vi.advanceTimersByTime(1);
+    const release = { action: 'release' as const, permit, recovery, snapshot: (await rpc.observeStorage()).id };
+    gate.mockImplementationOnce(deny);
+    await expect(rpc.guardStorageRecovery(release)).rejects.toThrow('fenced');
+    expect((await rpc.readStorageRecovery(permit))?.state).toBe('settled');
+    await rpc.guardStorageRecovery(release);
+    expect((await rpc.readStorageRecovery(permit))?.state).toBe('released');
+    expect(wrote).toHaveBeenCalledTimes(5);
+    expect(gate).toHaveBeenCalledTimes(5);
+    for (const args of gate.mock.calls) expect(args).toEqual([{ project: scope.project, stack: scope.stack }]);
+  });
 });
 
 describe('storage decline guards', () => {

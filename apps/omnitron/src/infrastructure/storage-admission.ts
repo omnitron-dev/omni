@@ -4,9 +4,10 @@ import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type {
   StorageActivity, StorageBatch, StorageDecision, StoragePressure, StorageRecovery, StorageReservation, StorageScope,
   StorageDeclineCompletion, StorageDeclineGuard, StorageDeclineGuardRequest, StorageDeclineRelease,
+  StorageRecoveryGuardRequest, StorageRecoveryPermit, StorageRecoveryReceipt,
   StorageSettlement, StorageSnapshot, StorageStatus, StorageStatusRequest, StorageTicket,
 } from '../shared/dto/storage.js';
-import { storageGrant, storageSuccessor, storageTopology as topology, storageUuid } from '../shared/storage-job-policy.js';
+import { storageGrant, storageRecoveryDigest, storageSuccessor, storageTopology as topology, storageUuid } from '../shared/storage-job-policy.js';
 import { budgetFor, headroomDigest, insufficientSpace, storagePools, type Budget } from '../shared/storage-headroom.js';
 import { observationLifetime } from './storage-observation.js';
 
@@ -22,10 +23,19 @@ interface Hold {
 // A pre-attempt pin still fences the namespace. It can never prove that
 // a particular scheduler acquired or released the guard.
 type StoredGuard = Omit<StorageDeclineGuard, 'attemptId'> & { attemptId?: string };
+interface RecoveryGuard {
+  kind: 'recovery';
+  permit: StorageRecoveryPermit;
+  digest: string;
+  acquired: number;
+  topology: string;
+  binding: string;
+}
+type ReleasedRecovery = RecoveryGuard & { recovery: StorageRecovery; released: number };
 interface Job {
   revision: number;
   hold?: Hold;
-  guard?: { pin: StoredGuard; binding?: string; acquired: number; previous?: Job['settled'] };
+  guard?: RecoveryGuard | { kind?: never; pin: StoredGuard; binding?: string; acquired: number; previous?: Job['settled'] };
   lastCommitted?: string;
   settled?: { token?: string; batch: string; outcome: StorageSettlement['outcome'];
     recovery?: StorageRecovery; lease?: StorageReservation; declined?: StorageStatus['declined']; release?: StoredRelease };
@@ -37,6 +47,7 @@ interface Ledger {
   sampledAfter: number;
   minimumEpoch?: number;
   lastGuards?: Record<string, StoredRelease>;
+  lastRecoveries?: Record<string, ReleasedRecovery>;
 }
 type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvUpdateSync'>;
 const key = 'storage.batch.v1';
@@ -90,6 +101,29 @@ function validGuard(scope: string, pin: StoredGuard, binding: string | undefined
   return storageUuid(pin.attemptId) && pin.guardId !== pin.attemptId && binding === guardBinding(scope, pin, at);
 }
 
+function recoveryBinding(g: Pick<RecoveryGuard, 'digest' | 'topology' | 'acquired'>, proof?: StorageRecovery, released?: number) {
+  return createHash('sha256').update(JSON.stringify(['recovery-guard/1', g.digest, g.topology, g.acquired,
+    proof?.fenceDigest, released])).digest('hex');
+}
+
+function validRecovery(g: RecoveryGuard, value: StorageRecovery) {
+  return digest(value?.fenceDigest) && isDeepStrictEqual(value, { ...g.permit.key, outcome: 'committed',
+    successor: g.permit.successor, permitDigest: g.digest, fenceDigest: value.fenceDigest });
+}
+
+function validAssignment(scope: string, g: RecoveryGuard) {
+  return g?.kind === 'recovery' && digest(g.digest) && g.digest === storageRecoveryDigest(g.permit) &&
+    jobKey(g.permit.key) === scope && digest(g.topology) && bytes(g.acquired) &&
+    g.acquired >= Date.parse(g.permit.measuredAt) && g.acquired < Date.parse(g.permit.expiresAt);
+}
+
+function matchesHold(hold: Hold, permit: StorageRecoveryPermit) {
+  const { key: k } = permit;
+  return hold.submitted && hold.request.observedSettlement && hold.request.jobVersion === k.version &&
+    hold.request.expectedOwner === k.owner && hold.lease.owner === k.owner && hold.lease.batch === k.id &&
+    hold.lease.revision === k.revision && Date.parse(permit.measuredAt) > Date.parse(hold.lease.expiresAt);
+}
+
 function readLedger(current: Ledger | null): Ledger {
   if (current === null) return { jobs: {}, sampledAfter: 0 };
   if (!current.jobs || typeof current.jobs !== 'object' || Array.isArray(current.jobs) ||
@@ -102,11 +136,27 @@ function readLedger(current: Ledger | null): Ledger {
         !bytes(released) || !validGuard(scope, g, binding, released) || !digest(g.receiptDigest) ||
         (g.result !== 'approval-won' && g.result !== 'declined-unapproved'))))
     throw Error('Invalid storage decline confirmation');
+  if (current.lastRecoveries !== undefined && (!current.lastRecoveries || typeof current.lastRecoveries !== 'object' ||
+      Array.isArray(current.lastRecoveries) || Object.keys(current.lastRecoveries).length > 1024 ||
+      Object.entries(current.lastRecoveries).some(([scope, g]) =>
+        !validAssignment(scope, g) || !validRecovery(g, g.recovery) || !bytes(g.released) || g.released <= g.acquired ||
+        g.binding !== recoveryBinding(g, g.recovery, g.released) || (current.jobs[scope]?.revision ?? 0) <= g.permit.key.revision)))
+    throw Error('Invalid storage recovery release');
   for (const [id, record] of Object.entries(current.jobs)) {
     const { hold, revision } = record;
     // Older readers must reject an in-progress guard, even for an existing
     // job. Its previous settlement becomes visible again only after release.
-    if (Object.hasOwn(record, 'guard')) {
+    if (record.guard?.kind === 'recovery') {
+      // Keep the real debt through settlement. Older readers reject this
+      // guard before they can issue a competing claim or skip confirmation.
+      const g = record.guard;
+      const proof = hold ? undefined : record.settled?.recovery;
+      if (!validAssignment(id, g) || g.binding !== recoveryBinding(g, proof) ||
+          (hold ? !matchesHold(hold, g.permit) || hold.topology !== g.topology :
+            !proof || !validRecovery(g, proof) || revision !== g.permit.key.revision + 1 ||
+            record.lastCommitted !== g.permit.key.id || record.settled?.outcome !== 'committed'))
+        throw Error('Invalid storage recovery guard');
+    } else if (Object.hasOwn(record, 'guard')) {
       const g = record.guard;
       if (!g || !validGuard(id, g.pin, g.binding, g.acquired) || g.pin.revision !== revision || !bytes(g.acquired) ||
           Object.hasOwn(g.pin, 'result') || Object.hasOwn(g.pin, 'receiptDigest') ||
@@ -290,7 +340,8 @@ export class StorageAdmission {
     const job = ledger.jobs[id], last = query ? query.release : ledger.lastGuards?.[id];
     return {
       ...(headroom && { headroom }),
-      ...(job?.guard && { declineGuard: guardStatus(job.guard.pin) }),
+      ...(job?.guard?.kind === 'recovery' ? { recoveryPermitDigest: job.guard.digest, recoveryAcquiredMs: job.guard.acquired } :
+        job?.guard && { declineGuard: guardStatus(job.guard.pin) }),
       ...(last?.pin.attemptId && releaseStatus(last)),
       ...(query && { declineCheck: query.check }),
       revision: job?.revision ?? 0, submitted: job?.hold?.submitted ?? false,
@@ -306,6 +357,66 @@ export class StorageAdmission {
     };
   }
 
+  /** Passive lookup after a lost response. Never substitutes a newer session. */
+  readRecovery(permit: StorageRecoveryPermit): StorageRecoveryReceipt | undefined {
+    const digest = storageRecoveryDigest(permit);
+    if (!digest) return;
+    const ledger = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }));
+    const scope = jobKey(permit.key);
+    const job = ledger.jobs[scope], g = job?.guard;
+    if (job && g?.kind === 'recovery' && g.digest === digest && isDeepStrictEqual(g.permit, permit)) {
+      const result = { permit: g.permit, digest };
+      return job.hold ? { ...result, state: 'assigned' } :
+        { ...result, state: 'settled', recovery: job.settled!.recovery! };
+    }
+    const last = ledger.lastRecoveries?.[scope];
+    if (last?.digest === digest && isDeepStrictEqual(last.permit, permit))
+      return { permit: last.permit, digest, state: 'released', recovery: last.recovery };
+    return undefined;
+  }
+
+  /** Pin one receiver before it fences the predecessor. Expiring the
+   * sample never gives another session permission to act. */
+  guardRecovery(input: StorageRecoveryGuardRequest): void {
+    const { action, permit } = input;
+    const digest = storageRecoveryDigest(permit);
+    const invalid = () => Error('Storage recovery assignment changed');
+    if (!digest || !isDeepStrictEqual(input, action === 'acquire' ? { action, permit } :
+        action === 'release' ? { action, permit, snapshot: input.snapshot, recovery: input.recovery } : null)) throw invalid();
+    const scope = jobKey(permit.key);
+    const epoch = storageSuccessor(permit.key.owner, permit.successor)!;
+    this.db.kvUpdateSync<Ledger>(key, current => {
+      const ledger = readLedger(current);
+      const job = ledger.jobs[scope], now = Date.now();
+      const sample = this.recent.get(action === 'acquire' ? permit.snapshotId : input.snapshot);
+      if (!job || !sample || this.latest !== sample.id || sample.owner !== permit.successor ||
+          this.owner(permit.key) !== permit.successor || epoch < (ledger.minimumEpoch ?? 0) ||
+          sample.gaps.length || sample.writeVerified !== false || !fresh(sample, now, ledger.sampledAfter) ||
+          Date.parse(sample.expiresAt) - Date.parse(sample.measuredAt) > observationLifetime) throw invalid();
+      const signature = topology({ ...sample, owner: permit.key.owner });
+      if (action === 'acquire') {
+        const hold = job.hold;
+        if (job.guard || !hold || !matchesHold(hold, permit) || sample.id === hold.observation ||
+            permit.measuredAt !== sample.measuredAt || permit.expiresAt !== sample.expiresAt ||
+            signature !== hold.topology || !(storageBudget(sample, hold.request) instanceof Map) ||
+            Object.values(ledger.jobs).some(j => j.guard?.kind === 'recovery' && j.guard.permit.permitId === permit.permitId) ||
+            Object.values(ledger.lastRecoveries ?? {}).some(g => g.permit.permitId === permit.permitId)) throw invalid();
+        const pin = { digest, acquired: now, topology: signature };
+        job.guard = { kind: 'recovery', permit, ...pin, binding: recoveryBinding(pin) };
+        ledger.minimumEpoch = epoch;
+      } else {
+        const g = job.guard, { recovery } = input;
+        if (g?.kind !== 'recovery' || g.digest !== digest || !isDeepStrictEqual(g.permit, permit) ||
+            g.topology !== signature || job.hold || !validRecovery(g, recovery) ||
+            !isDeepStrictEqual(job.settled?.recovery, recovery) || !storagePools(sample)) throw invalid();
+        (ledger.lastRecoveries ??= {})[scope] = { ...g, recovery, released: now, binding: recoveryBinding(g, recovery, now) };
+        delete job.guard;
+        ledger.sampledAfter = now;
+      }
+      return ledger;
+    });
+  }
+
   activity(): StorageActivity[] {
     const view = new Map(this.denied);
     const ledger = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }));
@@ -313,7 +424,7 @@ export class StorageAdmission {
     for (const [id, { hold, lastCommitted, guard }] of Object.entries(ledger.jobs)) {
       if (guard) {
         const [project, stack, job] = JSON.parse(id) as [string, string, string];
-        active.push({ project, stack, job, batch: guard.pin.id, phase: 'reconcile',
+        active.push({ project, stack, job, batch: guard.kind === 'recovery' ? guard.permit.key.id : guard.pin.id, phase: 'reconcile',
           measuredAt: new Date(guard.acquired).toISOString(), ...(lastCommitted && { lastCommitted }) });
         view.delete(id);
         continue;
@@ -466,7 +577,7 @@ export class StorageAdmission {
       const record = ledger.jobs[scope], prior = ledger.lastGuards?.[scope];
       const sample = this.recent.get(snapshot);
       const now = Date.now();
-      if (!sample || sample.id !== this.latest || sample.owner !== authority || this.owner(intent) !== authority ||
+      if (record?.guard?.kind === 'recovery' || !sample || sample.id !== this.latest || sample.owner !== authority || this.owner(intent) !== authority ||
           (storageGrant(authority)?.epoch ?? 0) < (ledger.minimumEpoch ?? 0) ||
           !fresh(sample, now, Math.max(ledger.sampledAfter, prior?.released ?? 0, record?.guard?.acquired ?? 0)) ||
           sample.gaps.length || sample.writeVerified !== false || record?.hold || (record?.revision ?? 0) !== revision ||
@@ -476,7 +587,7 @@ export class StorageAdmission {
         const slots = new Set([...Object.keys(ledger.lastGuards ?? {}), ...Object.keys(ledger.jobs), scope]);
         if (record?.guard || slots.size > 1024 || prior?.pin.id === id ||
             (prior?.pin.result === 'approval-won' && prior.pin.revision === revision) ||
-            Object.values(ledger.jobs).some(j => j.guard?.pin.attemptId === attemptId) ||
+            Object.values(ledger.jobs).some(j => j.guard?.kind !== 'recovery' && j.guard?.pin.attemptId === attemptId) ||
             Object.values(ledger.lastGuards ?? {}).some(last => last.pin.attemptId === attemptId)) throw invalid();
         const pin = { ...identity, guardId: randomUUID() };
         if (pin.guardId === attemptId) throw invalid();
@@ -572,6 +683,9 @@ export class StorageAdmission {
         (outcome === 'cancel-unsubmitted' && job.hold.submitted)) throw Error('Storage ticket changed');
       const hold = job.hold;
       if (hold.request.observedSettlement && !isDeepStrictEqual(hold.lease, ticket)) throw Error('Storage ticket changed');
+      const guard = job.guard;
+      if (guard && (guard.kind !== 'recovery' || !recovery || !validRecovery(guard, recovery)))
+        throw Error('Storage recovery assignment changed');
       let authority = hold.lease.owner;
       if (recovery !== undefined) {
         const { project, stack, job: name, revision } = hold.lease;
@@ -580,7 +694,8 @@ export class StorageAdmission {
         if (!epoch || !hold.submitted || !hold.request.observedSettlement || authority !== hold.request.expectedOwner ||
             !version || !digest(version) || outcome !== 'committed' || !digest(recovery.fenceDigest) ||
             !isDeepStrictEqual(recovery, { project, stack, job: name, owner: authority, id: batch, revision,
-              version, outcome, successor: recovery.successor, fenceDigest: recovery.fenceDigest }))
+              version, outcome, successor: recovery.successor, fenceDigest: recovery.fenceDigest,
+              ...(guard && { permitDigest: guard.digest }) }))
           throw Error('Storage recovery changed');
         authority = recovery.successor;
         // Persist the execution grant floor with the receipt. An old handle
@@ -594,6 +709,7 @@ export class StorageAdmission {
         if (!sample || snapshot !== this.latest || snapshot === hold.observation ||
             sample.owner !== authority || this.owner(hold.request) !== sample.owner ||
             (recovery && Date.parse(sample.measuredAt) <= Date.parse(hold.lease.expiresAt)) ||
+            (guard && (sample.id === guard.permit.snapshotId || Date.parse(sample.measuredAt) <= guard.acquired)) ||
             Date.parse(sample.measuredAt) < Date.parse(hold.measuredAt) ||
             !fresh(sample, Date.now(), ledger.sampledAfter) ||
             topology({ ...sample, owner: hold.lease.owner }) !== hold.topology ||
@@ -603,6 +719,7 @@ export class StorageAdmission {
       delete job.hold;
       job.revision++;
       job.settled = { token, batch, outcome, ...(recovery && { recovery, lease: hold.lease }) };
+      if (guard) guard.binding = recoveryBinding(guard, recovery);
       if (outcome === 'committed') job.lastCommitted = batch;
       ledger.sampledAfter = Math.max(Date.now(), ledger.sampledAfter);
       return ledger;

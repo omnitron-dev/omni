@@ -650,3 +650,59 @@ matching receipt at exactly the next revision confirms success. On error
 or a false result retain the evidence and the debt for review. A subsequent
 check after an uncertain emergency attempt can observe the recorded outcome
 but cannot send a second settlement.
+
+### Assign one receiver session after a crash
+
+Use the following additional steps when the receiving session is created
+during recovery. Only a trusted scheduler with control-plane access performs
+them. Keep its client, journal, session identity and database credentials
+outside the application. The scheduler independently verifies the original
+approval and committed effect before it requests an assignment.
+
+1. After the submitted ticket expires, collect a fresh observation under the
+   successor. Save a new UUIDv4 for this attempt and the entire permit in
+   durable storage **before** sending anything. Use the original business key
+   and evidence. The receiver supplies lowercase SHA-256 digests of the effect
+   and exact session, including the database instance and session start time
+   at full precision. A login name or PID alone can be reused.
+
+   ```ts
+   const permit = {
+     key: savedKey, proofSha256, review, effectDigest, sessionDigest, permitId,
+     successor: observation.owner, snapshotId: observation.id,
+     measuredAt: observation.measuredAt, expiresAt: observation.expiresAt,
+   }
+   await persistAttempt(permit)
+   await infra.guardStorageRecovery({ action: 'acquire', permit })
+   const decision = await infra.readStorageRecovery(permit)
+   ```
+
+2. Require `assigned`, the exact permit and a matching
+   `storageRecoveryDigest(permit)`. Check that the successor and session are
+   still current. Both timestamps are UTC strings copied from the observation.
+   Its expiry limits acquisition. It never frees a session or authorizes work
+   on stale evidence. Keep all writers stopped if the session is lost.
+3. Under the receiver's transaction lock verify the assignment, original
+   evidence, effect and actual session. Permanently exclude the old writer
+   and commit the fence with the assignment digest. Include that digest as
+   `permitDigest` in the independent `readFence` result. Pass the same
+   `permit` to `recoverCommitted` with the original approval. A new observation
+   must be later than acquisition. The assignment alone cannot prove a commit.
+4. Confirm the exact recovery at the next revision and `settled` through
+   `readStorageRecovery(permit)`. Persist the confirmation at the receiver.
+   Admission and handoff still remain blocked. Only after that commit, use
+   a fresh observation taken after settlement to release the assignment.
+
+   ```ts
+   await infra.guardStorageRecovery({
+     action: 'release', permit, recovery: verifiedRecovery, snapshot: fresh.id,
+   })
+   const confirmation = await infra.readStorageRecovery(permit)
+   ```
+
+5. Require `released` with the exact permit, digest and recovery. The owner
+   retains the most recent release per project, stack and job across new
+   reservations. Save it before the next recovery in this scope. Persist
+   any missing or conflicting response as unresolved. Resolve a lost reply
+   with the original lookup only. Never acquire, settle or release again on
+   the strength of a timeout.

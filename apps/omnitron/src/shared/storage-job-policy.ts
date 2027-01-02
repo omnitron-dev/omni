@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { StorageJobPolicy } from './storage-batch.js';
-import type { StorageSnapshot, VolumeUse } from './dto/storage.js';
+import type { StorageRecoveryPermit, StorageSnapshot, VolumeUse } from './dto/storage.js';
 
 /** Same inventory encoding in the recovery preflight and owner transaction. */
 export function storageTopology(snapshot: StorageSnapshot) {
@@ -29,6 +30,22 @@ export function storageGrant(authority: string) {
       !positive(epoch) || String(epoch) !== generation || !roots || !/^[a-f0-9]{64}$/.test(roots) || extra.length)
     return undefined;
   return { instance, epoch, roots };
+}
+
+/** Stable across transports. A matching digest alone never proves acquisition or a receiver fence. */
+export function storageRecoveryDigest(input: StorageRecoveryPermit): string | undefined {
+  if (!input?.key) return;
+  const { key, proofSha256, review, effectDigest, sessionDigest, successor, snapshotId, measuredAt, expiresAt, permitId } = input;
+  const { project, stack, job, owner, id, revision, version } = key;
+  const canonical = { key: { project, stack, job, owner, id, revision, version }, proofSha256, review,
+    effectDigest, sessionDigest, successor, snapshotId, measuredAt, expiresAt, permitId };
+  if (![project, stack, job, id, snapshotId].every(identifier) || !storageUuid(permitId) ||
+      !Number.isSafeInteger(revision) || revision < 0 || !Number.isSafeInteger(revision + 1) ||
+      ![proofSha256, review, effectDigest, sessionDigest, version].every(d => typeof d === 'string' && /^[a-f0-9]{64}$/.test(d)) ||
+      !storageSuccessor(owner, successor) || ![measuredAt, expiresAt].every(t =>
+        typeof t === 'string' && Number.isFinite(Date.parse(t)) && new Date(t).toISOString() === t) ||
+      Date.parse(measuredAt) >= Date.parse(expiresAt) || !isDeepStrictEqual(input, canonical)) return;
+  return createHash('sha256').update(JSON.stringify(['storage-recovery/1', canonical])).digest('hex');
 }
 
 /** Return the observed successor epoch on the same roots. The receiver must still fence the previous writer. */

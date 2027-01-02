@@ -9,8 +9,9 @@ import { StorageAdmission, reservedHostBytes } from '../../src/infrastructure/st
 import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
 import type { StorageSnapshot, VolumeUse } from '../../src/shared/dto/storage.js';
 import {
-  bindStorageJob, openStorageJournal, readStorageHeadroom, type StorageJobEntry, type StorageJobJournal, type StorageJobKey,
-  type StorageJobPolicy, type StorageJobReceipt, type StoragePeak, type StoragePeakHeadroom,
+  bindStorageJob, openStorageJournal, readStorageHeadroom, storageRecoveryDigest,
+  type StorageJobEntry, type StorageJobJournal, type StorageJobKey, type StorageJobPolicy, type StorageJobReceipt,
+  type StoragePeak, type StoragePeakHeadroom, type StorageRecoveryPermit,
 } from '../../src/shared/storage-batch.js';
 
 const GiB = 1024 ** 3;
@@ -337,19 +338,20 @@ it('does not infer headroom from an altered, replaced, expired or unsupported ob
 const localJournal = it.runIf(typeof process.getuid === 'function' &&
   typeof process.getBuiltinModule('node:sqlite')?.DatabaseSync.prototype.enableDefensive === 'function');
 
-function readyFixture({ onTestFinished }: TestContext, evidence?: { proofSha256: string; review: string }) {
+function readyFixture({ onTestFinished }: TestContext, evidence?: { proofSha256: string; review: string }, original = policy) {
   const x = fixture();
+  x.model.owner = original.expectedOwner;
   const dir = mkdtempSync(join(tmpdir(), 'unused-storage-'));
   const file = join(dir, 'job.sqlite'), integrityKey = randomBytes(32);
   const approval = { id, revision: 0, volumes: x.entry.volumes, scratchBytes: 1024, ...(evidence && { evidence }),
     subjectHash: 'a'.repeat(64), sourceHash: 'b'.repeat(64), cursorHash: 'c'.repeat(64), intentHash: 'd'.repeat(64) };
-  const open = (create = false) => openStorageJournal({ file, integrityKey, policy, create, maxEntries: 1,
+  const open = (create = false) => openStorageJournal({ file, integrityKey, policy: original, create, maxEntries: 1,
     execute: x.execute, readReceipt: async () => x.records.proof });
   const writer = open(true), operator = open();
   const saved = writer.approve(approval);
   onTestFinished(() => { writer.close(); operator.close(); rmSync(dir, { recursive: true, force: true }); });
   const options = { key: saved, approval, authority: x.rpc };
-  return { ...x, writer, operator, saved, options, jobs: bindStorageJob(x.rpc, policy, writer.journal), open };
+  return { ...x, writer, operator, saved, options, jobs: bindStorageJob(x.rpc, original, writer.journal), open };
 }
 
 const evidence = { proofSha256: 'e'.repeat(64), review: 'f'.repeat(64) };
@@ -694,6 +696,98 @@ localJournal('an atomic claim on another worker wins before withdrawal and keeps
   expect(x.status()).toEqual(state);
   expect(x.settle).not.toHaveBeenCalled();
   expect(x.debt()).toBe(4 * GiB + 1024);
+});
+
+localJournal('recovers one assigned session after a lost settlement reply and holds the next revision until release', async context => {
+  const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+  const executor = randomUUID();
+  const grant = (epoch: number) => [randomUUID(), executor, epoch, hash('roots')].join('/');
+  const previous = grant(7), successor = grant(8);
+  const x = readyFixture(context, evidence, { ...policy, expectedOwner: previous });
+  x.execute.mockRejectedValueOnce(Error('Business reply lost'));
+  expect(await x.jobs.run(id)).toEqual(pending);
+  const { key, approval } = x.options;
+  const ticket = x.status().outstanding!;
+  expect(x.status()).toMatchObject({ submitted: true, outstandingVersionDigest: hash(key.version) });
+  x.writer.close();
+  vi.advanceTimersByTime(Date.parse(ticket.expiresAt) - Date.now() + 1);
+  x.model.owner = successor;
+  x.records.proof = { ...key, outcome: 'committed' };
+
+  const authority = new InfrastructureRpcService(() => null);
+  authority.setStorageAdmission(x.openAdmission());
+  const settle = vi.spyOn(authority, 'settleStorage');
+  const sample = await authority.observeStorage();
+  const permit: StorageRecoveryPermit = { key, ...evidence, successor, permitId: randomUUID(),
+    sessionDigest: hash('receiver'), effectDigest: hash('business receipt'),
+    snapshotId: sample.id, measuredAt: sample.measuredAt, expiresAt: sample.expiresAt };
+  const digest = storageRecoveryDigest(permit)!;
+  expect(digest).toMatch(/^[a-f0-9]{64}$/);
+  expect(await authority.readStorageRecovery(permit)).toBeUndefined();
+  vi.advanceTimersByTime(12); // The observation predates acquisition.
+  await authority.guardStorageRecovery({ action: 'acquire', permit });
+  const assigned = { permit, digest, state: 'assigned' };
+  expect(await authority.readStorageRecovery(permit)).toStrictEqual(assigned);
+  const fence = { ...key, outcome: 'committed' as const, successor, fenceDigest: hash('writer stopped') };
+  const recovery = { ...fence, permitDigest: digest };
+  const options = { key, approval, authority, successor, permit, readFence: async () => recovery };
+  // A new sample at the acquisition instant must not consume the one settlement attempt.
+  expect(await x.operator.recoverCommitted(options)).toBe(false);
+  vi.advanceTimersByTime(1);
+  const foreign = { ...permit, sessionDigest: hash('other receiver') };
+  expect(await authority.readStorageRecovery(foreign)).toBeUndefined();
+  await expect(authority.guardStorageRecovery({ action: 'acquire', permit: foreign })).rejects.toThrow();
+  // Even a fence matching an altered permit must not consume the journal's one recovery CAS.
+  for (const changed of [foreign, { ...permit, effectDigest: hash('other receipt') },
+    { ...permit, proofSha256: evidence.review, review: evidence.proofSha256 }]) {
+    const permitDigest = storageRecoveryDigest(changed)!;
+    expect(permitDigest).not.toBe(digest);
+    const readFence = vi.fn(async () => ({ ...fence, permitDigest }));
+    expect(await x.operator.recoverCommitted({ ...options, permit: changed, readFence })).toBe(false);
+    if (changed.review !== evidence.review) expect(readFence).not.toHaveBeenCalled();
+  }
+  expect(await x.operator.recoverCommitted({ key, approval, authority, successor, readFence: async () => fence })).toBe(false);
+  expect(await x.operator.recoverCommitted({ ...options, readFence: async () => fence })).toBe(false);
+  expect(await authority.readStorageRecovery(permit)).toStrictEqual(assigned);
+  expect(x.status().outstanding).toStrictEqual(ticket);
+  expect(settle).not.toHaveBeenCalled();
+
+  settle.mockImplementationOnce(async request => {
+    await InfrastructureRpcService.prototype.settleStorage.call(authority, request);
+    throw Error('Settlement reply lost');
+  });
+  await expect(x.operator.recoverCommitted(options)).rejects.toThrow('Settlement reply lost');
+  const settlementSample = x.model.observations.at(-1)!;
+  expect(settle).toHaveBeenCalledExactlyOnceWith({ ticket, outcome: 'committed', recovery, snapshot: settlementSample });
+  await expect(authority.guardStorageRecovery({ action: 'release', permit, recovery, snapshot: settlementSample })).rejects.toThrow();
+  x.operator.close();
+  const reader = x.open();
+  context.onTestFinished(() => reader.close());
+  const restarted = new InfrastructureRpcService(() => null);
+  restarted.setStorageAdmission(x.openAdmission());
+  const repeated = vi.spyOn(restarted, 'settleStorage');
+  vi.advanceTimersByTime(1);
+  const settled = { ...assigned, state: 'settled', recovery };
+  expect(await restarted.readStorageRecovery(permit)).toStrictEqual(settled);
+  expect(await reader.recoverCommitted({ ...options, authority: restarted })).toBe(true);
+  expect(await restarted.storageStatus(scope)).toMatchObject({ lastCommitted: id, revision: 1, submitted: false,
+    recovered: recovery, recoveryPermitDigest: digest });
+  const next = async () => restarted.reserveStorage({ ...scope, expectedOwner: successor, revision: 1,
+    batch: 'page-2', volumes: [], scratchBytes: 1, snapshot: (await restarted.observeStorage()).id });
+  expect(await next()).toMatchObject({ state: 'paused_capacity', reason: 'busy' });
+  vi.advanceTimersByTime(1);
+  await expect(restarted.guardStorageRecovery({ action: 'release', permit: foreign, recovery,
+    snapshot: (await restarted.observeStorage()).id })).rejects.toThrow();
+  expect(await restarted.readStorageRecovery(permit)).toStrictEqual(settled);
+  vi.advanceTimersByTime(1);
+  const fresh = await restarted.observeStorage();
+  await restarted.guardStorageRecovery({ action: 'release', permit, recovery, snapshot: fresh.id });
+  expect(await restarted.readStorageRecovery(permit)).toStrictEqual({ ...settled, state: 'released' });
+  vi.advanceTimersByTime(1);
+  expect(await next()).toMatchObject({ state: 'reserved' });
+  for (const call of [x.reserve, x.submit, x.execute, settle]) expect(call).toHaveBeenCalledOnce();
+  expect(x.settle).not.toHaveBeenCalled();
+  expect(repeated).not.toHaveBeenCalled();
 });
 
 it.runIf(typeof process.getuid === 'function' &&

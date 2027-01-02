@@ -702,6 +702,8 @@ export interface IOmnitronInfraService {
   observeStorage(): Promise<import('./storage.js').StorageSnapshot>;
   storageStatus(scope: import('./storage.js').StorageStatusRequest): Promise<import('./storage.js').StorageStatus>;
   guardStorageDecline(input: import('./storage.js').StorageDeclineGuardRequest): Promise<void>;
+  guardStorageRecovery(input: import('./storage.js').StorageRecoveryGuardRequest): Promise<void>;
+  readStorageRecovery(permit: import('./storage.js').StorageRecoveryPermit): Promise<import('./storage.js').StorageRecoveryReceipt | undefined>;
   reserveStorage(input: import('./storage.js').StorageBatch): Promise<import('./storage.js').StorageDecision>;
   submitStorage(ticket: import('./storage.js').StorageTicket): Promise<import('./storage.js').StorageDecision>;
   settleStorage(data: import('./storage.js').StorageSettlement): Promise<void>;

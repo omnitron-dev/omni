@@ -8,10 +8,13 @@ export {
   openStorageJournal, StorageJournalFullError, type StorageApproval, type StorageUnapprovedDecline, type StorageJournalOptions,
   type StorageJournalCapacity, type StorageDeclineOptions, type StorageRecoveryOptions, type StorageObligation, type TrustedJournal,
 } from './storage-journal.js';
-export type { StorageDeclineGuard, StorageDeclineGuardRequest, StorageDeclineRelease, StorageJobKey, StorageRecovery } from './dto/storage.js';
+export type {
+  StorageDeclineGuard, StorageDeclineGuardRequest, StorageDeclineRelease, StorageJobKey, StorageRecovery,
+  StorageRecoveryPermit, StorageRecoveryReceipt, StorageRecoveryGuardRequest,
+} from './dto/storage.js';
 /** Compare the physical destinations of an observation with the owner's guard. */
 export { storageTopology };
-export { storageSuccessor } from './storage-job-policy.js';
+export { storageSuccessor, storageRecoveryDigest } from './storage-job-policy.js';
 export { readStorageHeadroom, type StorageHeadroom, type StoragePeak, type StoragePeakHeadroom } from './storage-headroom.js';
 
 type Owner = Pick<IOmnitronInfraService, 'storageStatus' | 'observeStorage' | 'reserveStorage' | 'submitStorage' | 'settleStorage'>;

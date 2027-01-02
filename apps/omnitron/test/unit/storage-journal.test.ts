@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -18,8 +18,13 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { afterEach, it, vi, type TestContext } from 'vitest';
+import { createNullLogger } from '@omnitron-dev/titan/module/logger';
+import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
+import { StorageAdmission } from '../../src/infrastructure/storage-admission.js';
+import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
 import {
   openStorageJournal,
+  storageTopology,
   StorageJournalFullError,
   type StorageApproval,
   type StorageUnapprovedDecline,
@@ -311,6 +316,143 @@ test('approve wins once and excludes the pre-approval decline, including after c
   assert.equal(reader.declineUnapproved(reviewedWork), undefined);
   assert.equal(reader.readUnapprovedDecline(reviewedWork), undefined);
 });
+
+function openOwner(state: DaemonStateStore) {
+  const rpc = new InfrastructureRpcService(() => null);
+  rpc.setStorageAdmission(new StorageAdmission(state, async () => {
+    const measuredAt = new Date().toISOString();
+    const room = { totalBytes: 2 ** 40, availableBytes: 2 ** 38, observedAt: measuredAt };
+    const uses = policy.destinations.map(pin => ({ ...scope, ...pin, ...room, container: pin.service }));
+    return { id: randomUUID(), owner, measuredAt, expiresAt: expires(), gaps: [], writeVerified: false,
+      host: [{ role: 'scratch', device: 'disk', ...room }], volumes: [{ engine: 'local', device: 'disk', filesystemId: 'data', uses }] };
+  }, () => owner));
+  return rpc;
+}
+
+test('a competing approval keeps its own key across guard release and lost replies', async (t) => {
+  const x = fixture(t);
+  const scheduler = x.open(true);
+  const approve = await actor(t, x.opts, { phase: 'quota', approval: reviewedWork });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const state = new DaemonStateStore(createNullLogger(), join(x.folder, 'owner.db'));
+  const local = new DaemonStateStore(createNullLogger(), join(x.folder, 'scheduler.db'));
+  try {
+    const authority = openOwner(state);
+    const sample = await authority.observeStorage();
+    const intent = local.kvInsertOnceSync('intent', { key: scheduler.unapprovedKey(reviewedWork), attemptId: randomUUID() });
+    await authority.guardStorageDecline({ action: 'acquire', ...intent, snapshot: sample.id });
+    assert.deepEqual(await approve(), ['approved', 0]);
+    assert.equal(scheduler.declineUnapproved(reviewedWork), undefined);
+    assert.equal(scheduler.readUnapprovedDecline(reviewedWork), undefined);
+    const approved = await scheduler.journal.resolve(business);
+    assert(approved?.state === 'ready' && scheduler.matchesApproval(reviewedWork, approved.key));
+    assert.notEqual(approved.key.version, intent.key.version);
+    const held = (await authority.storageStatus(scope)).declineGuard;
+    assert(held);
+    assert.deepEqual(held, { id: business, revision: 0, owner, guardId: held.guardId, attemptId: intent.attemptId,
+      versionDigest: hash(intent.key.version), topology: storageTopology(sample) });
+    const options = { authority, key: approved.key, approval: reviewedWork };
+    const settle = vi.spyOn(authority, 'settleStorage');
+    assert.equal(await scheduler.declineReady(options), false);
+    assert.deepEqual(await scheduler.journal.resolve(business), approved);
+    assert.equal(settle.mock.calls.length, 0);
+
+    // Commit and independently read back the decision with both keys before release.
+    const decision = { ...intent, held, approvedKey: approved.key, result: 'approval-won' as const, quotaHeld: true };
+    local.kvInsertOnceSync('decision', decision);
+    await local.dispose();
+    const saved = local.kvGetSync<typeof decision>('decision', { strict: true });
+    assert.deepEqual(saved, decision);
+    vi.setSystemTime(Date.now() + 1);
+    const finish = { action: 'release' as const, ...intent, guardId: held.guardId, result: decision.result,
+      snapshot: (await authority.observeStorage()).id, receiptDigest: hash(JSON.stringify(saved)) };
+    await assert.rejects(authority.guardStorageDecline({ ...finish, key: approved.key }));
+    assert.deepEqual((await authority.storageStatus(scope)).declineGuard, held);
+    await authority.guardStorageDecline(finish); // Lost response after commit.
+    scheduler.close();
+    await state.dispose();
+
+    const recovered = x.open(), next = openOwner(state);
+    const guard = vi.spyOn(next, 'guardStorageDecline');
+    const status = await next.storageStatus(scope);
+    assert.equal(status.declineGuard, undefined);
+    assert.equal(status.declineAfterMs, Date.now());
+    assert(status.lastDeclineGuard);
+    assert.deepEqual(status.lastDeclineGuard, { ...held, result: decision.result, receiptDigest: finish.receiptDigest });
+    const withdraw = { ...options, authority: next };
+    const settleOnce = vi.spyOn(next, 'settleStorage');
+    assert.equal(await recovered.declineReady(withdraw), false); // Still the release millisecond.
+    assert.deepEqual(await recovered.journal.resolve(business), approved);
+    vi.setSystemTime(Date.now() + 1);
+    assert.equal(await recovered.declineReady({ ...withdraw, key: intent.key }), false);
+    const changed = { ...status, lastDeclineGuard: { ...status.lastDeclineGuard, versionDigest: hash(approved.key.version) } };
+    const read = vi.spyOn(next, 'storageStatus').mockResolvedValue(changed);
+    assert.equal(await recovered.declineReady(withdraw), false);
+    read.mockRestore();
+    assert.deepEqual(await recovered.journal.resolve(business), approved);
+    assert.equal(settleOnce.mock.calls.length, 0);
+    settleOnce.mockImplementationOnce(async request => {
+      await InfrastructureRpcService.prototype.settleStorage.call(next, request);
+      throw Error('Lost withdrawal reply');
+    });
+    await assert.rejects(recovered.declineReady(withdraw), /Lost withdrawal reply/);
+    recovered.close();
+    assert.equal(local.kvGetSync<typeof decision>('decision', { strict: true })?.quotaHeld, true);
+    const reader = x.open();
+    assert.equal(await reader.declineReady(withdraw), true);
+    assert.equal((await reader.journal.resolve(business))?.state, 'withdrawn');
+    assert.equal(await reader.journal.claim(approved.key, expires()), false);
+    assert.equal((await next.storageStatus(scope)).revision, 1);
+    assert.equal(guard.mock.calls.length, 0);
+    assert.equal(settleOnce.mock.calls.length, 1);
+    assert.equal(reader.capacity().used, 1);
+    assert.equal(x.state.executes, 0);
+  } finally {
+    await state.dispose();
+    await local.dispose();
+  }
+});
+
+for (const before of [true, false]) test(
+  `a guard acquired ${before ? 'before' : 'after'} the withdrawal CAS cannot authorize settlement`,
+  async t => {
+    const x = fixture(t);
+    const db = new DaemonStateStore(createNullLogger(), join(x.folder, 'owner.db'));
+    try {
+      const authority = openOwner(db);
+      const writer = x.open(true);
+      const key = writer.approve(reviewedWork);
+      const intent = writer.unapprovedKey(reviewedWork);
+      const acquire = async () => authority.guardStorageDecline({ action: 'acquire', attemptId: randomUUID(),
+        key: intent, snapshot: (await authority.observeStorage()).id });
+      let reads = 0;
+      const reader = x.open(false, { async readReceipt() {
+        if (before && ++reads === 2) await acquire();
+        return undefined;
+      } });
+      const settle = vi.spyOn(authority, 'settleStorage');
+      const options = { key, authority, approval: reviewedWork };
+      if (before) {
+        assert.equal(await reader.declineReady(options), false);
+      } else {
+        settle.mockImplementationOnce(async request => {
+          await acquire();
+          await InfrastructureRpcService.prototype.settleStorage.call(authority, request);
+        });
+        await assert.rejects(reader.declineReady(options), /withdrawal changed/);
+      }
+      assert.equal((await writer.journal.resolve(business))?.state, before ? 'ready' : 'withdrawn');
+      assert.equal(await writer.declineReady(options), false);
+      assert.equal(settle.mock.calls.length, before ? 0 : 1);
+      const status = await authority.storageStatus(scope);
+      assert(status.declineGuard && !status.declined);
+      assert.equal(status.revision, 0);
+      assert.equal(x.state.executes, 0);
+    } finally {
+      await db.dispose();
+    }
+  }
+);
 
 test('reads only the original evidenced claim across connections, dispatch, expiry and settlement', async (t) => {
   const x = fixture(t);

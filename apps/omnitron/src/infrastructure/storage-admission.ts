@@ -252,12 +252,13 @@ export class StorageAdmission {
   status(scope: StorageScope): StorageStatus {
     const ledger = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }));
     const id = jobKey(scope);
-    const job = ledger.jobs[id], last = ledger.lastGuards?.[id]?.pin;
+    const job = ledger.jobs[id], last = ledger.lastGuards?.[id];
     return {
       ...(job?.guard && { declineGuard: guardStatus(job.guard.pin) }),
-      ...(last?.attemptId && { lastDeclineGuard: {
-        ...guardStatus(last), result: last.result, receiptDigest: last.receiptDigest,
-      } }),
+      ...(last?.pin.attemptId && {
+        lastDeclineGuard: { ...guardStatus(last.pin), result: last.pin.result, receiptDigest: last.pin.receiptDigest },
+        declineAfterMs: Math.max(ledger.sampledAfter, last.released),
+      }),
       revision: job?.revision ?? 0, submitted: job?.hold?.submitted ?? false,
       ...(job?.lastCommitted && { lastCommitted: job.lastCommitted }),
       ...(job?.hold && { outstanding: job.hold.lease }),
@@ -482,14 +483,19 @@ export class StorageAdmission {
       const record = ledger.jobs[scope], hold = record?.hold;
       const sample = this.recent.get(snapshot);
       const last = ledger.lastGuards?.[scope];
-      if (record?.guard || (last?.pin.result === 'declined-unapproved' && last.pin.id === id) ||
-          !sample || sample.id !== this.latest || sample.owner !== owner || this.owner(intent) !== owner ||
+      if (record?.guard || !sample || sample.id !== this.latest || sample.owner !== owner || this.owner(intent) !== owner ||
           (storageGrant(owner)?.epoch ?? 0) < (ledger.minimumEpoch ?? 0) ||
           !fresh(sample, Date.now(), Math.max(ledger.sampledAfter, last?.released ?? 0)) ||
           sample.gaps.length || sample.writeVerified !== false ||
           (!record && Object.keys(ledger.jobs).length >= 1024) || (record?.revision ?? 0) !== revision ||
           record?.lastCommitted === id || record?.settled?.declined?.id === id ||
           !isDeepStrictEqual(hold?.lease, ticket) || (hold?.submitted ?? false) !== submitted)
+        throw Error('Storage withdrawal changed');
+      // The trusted journal verifies the winning approval. The controller
+      // can independently exclude the refusal key, even without a ticket.
+      if (last?.pin.id === id && (last.pin.result !== 'approval-won' || last.pin.owner !== owner ||
+          last.pin.revision !== revision || last.pin.topology !== topology(sample) ||
+          last.pin.versionDigest === createHash('sha256').update(version).digest('hex')))
         throw Error('Storage withdrawal changed');
       if (hold && (hold.lease.owner !== owner || hold.lease.batch !== id || !hold.lease.observedSettlement ||
           hold.request.expectedOwner !== owner || hold.request.jobVersion !== version ||

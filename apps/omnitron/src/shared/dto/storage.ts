@@ -131,6 +131,8 @@ export type StorageDeclineGuardRequest = { key: StorageJobKey; snapshot: string;
 export interface StorageStatus {
   declineGuard?: StorageDeclineGuard;
   lastDeclineGuard?: StorageDeclineGuard & StorageDeclineCompletion;
+  /** After release the owner's observation must start strictly after this owner-clock timestamp. */
+  declineAfterMs?: number;
   revision: number;
   lastCommitted?: string;
   outstanding?: StorageReservation;

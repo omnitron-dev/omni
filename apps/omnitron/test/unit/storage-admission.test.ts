@@ -805,7 +805,8 @@ describe('storage decline guards', () => {
         expect(await late).toMatchObject({ state: 'paused_capacity', reason: 'changed' });
         await close();
         const restored = open();
-        expect(restored.status(scope)).toEqual({ revision: 0, submitted: false, lastDeclineGuard: { ...pin, result, receiptDigest } });
+        expect(restored.status(scope)).toEqual({ revision: 0, submitted: false, declineAfterMs: Date.now(),
+          lastDeclineGuard: { ...pin, result, receiptDigest } });
         expect(restored.assertDrained()).toBeUndefined();
         vi.advanceTimersByTime(1);
         const fresh = (await restored.observe()).id;
@@ -916,15 +917,18 @@ describe('storage decline guards', () => {
       service.guardDecline(acquire((await service.observe()).id));
       const { guardId } = service.status(scope).declineGuard!;
       vi.advanceTimersByTime(1);
-      const withdrawal = { outcome: 'declined-ready' as const, key, snapshot: (await peer.observe()).id,
+      const approvedKey = { ...key, version: 'f'.repeat(64) };
+      const withdrawal = { outcome: 'declined-ready' as const, key: approvedKey, snapshot: (await peer.observe()).id,
         submitted: false, proof: 'c'.repeat(64) };
       service.guardDecline({ ...release((await service.observe()).id, guardId), result });
       expect(() => peer.declineReady(withdrawal)).toThrow();
       vi.advanceTimersByTime(1);
       const fresh = { ...withdrawal, snapshot: (await peer.observe()).id };
+      expect(() => peer.declineReady({ ...fresh, key })).toThrow();
+      expect(service.status(scope)).toMatchObject({ revision: 0, lastDeclineGuard: { result, guardId } });
       if (result === 'approval-won') {
         peer.declineReady(fresh);
-        expect(service.status(scope)).toMatchObject({ revision: 1, declined: key });
+        expect(service.status(scope)).toMatchObject({ revision: 1, declined: approvedKey });
       } else {
         expect(() => peer.declineReady(fresh)).toThrow();
         expect(service.status(scope)).toMatchObject({ revision: 0, lastDeclineGuard: { result, guardId } });

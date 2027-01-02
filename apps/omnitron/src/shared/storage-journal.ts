@@ -728,7 +728,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     const { outstanding: ticket, submitted } = current;
     // A read while the one decline request is still in flight must not
     // supersede its observation by starting another inventory scan.
-    if ((state === false && !confirmed(current)) || current.lastCommitted === key.id ||
+    if (current.declineGuard !== undefined || (state === false && !confirmed(current)) || current.lastCommitted === key.id ||
         await readReceipt(key) !== undefined) return false;
     const snapshot = await observe(authority, owner, current);
     if (snapshot?.readyDecline !== true) return false;
@@ -736,6 +736,15 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     // be distinguished from one that is still in transit.
     if (state === false) return confirmed(current) && confirmed(await authority.storageStatus(scope)) &&
       await readReceipt(key) === undefined;
+    // An observation shared with an earlier reader can predate release.
+    // Compare only owner timestamps before consuming the one withdrawal.
+    const { lastDeclineGuard: last, declineAfterMs: after } = current;
+    if (last !== undefined || after !== undefined) {
+      if (!last || after === undefined || !validSize(after) || !(Date.parse(snapshot.measuredAt) > after)) return false;
+      if (last.id === key.id && (last.result !== 'approval-won' || last.owner !== key.owner ||
+          last.revision !== key.revision || last.topology !== storageTopology(snapshot) || !approval.evidence ||
+          last.versionDigest !== createHash('sha256').update(declinedIntent(approval).result.key.version).digest('hex'))) return false;
+    }
     if (current.revision !== key.revision || typeof submitted !== 'boolean' ||
         (ticket === undefined ? !released(current) : !ticket || !id(ticket.token) || !Number.isFinite(Date.parse(ticket.expiresAt)) ||
           current.outstandingVersionDigest !== createHash('sha256').update(key.version).digest('hex') ||
@@ -744,7 +753,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
             expiresAt: ticket.expiresAt, observedSettlement: true }))) return false;
     // Inventory and owner reads can outlive a late application acknowledgement.
     // Check it again immediately before competing with claim on the ready row.
-    if (!same(await authority.storageStatus(scope), current) || await readReceipt(key) !== undefined ||
+    if (await readReceipt(key) !== undefined || !same(await authority.storageStatus(scope), current) ||
         !matchesApproval(approval, key) ||
         !update(key, row => {
           if (row.expires !== null || row.dispatched || row.outcome !== null || row.settling || row.rollback) return false;

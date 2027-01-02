@@ -284,9 +284,7 @@ use this ID. For this outcome `await store.journal.resolve(id)` returns
 If the ID is already occupied, including by a prior refusal, the write
 returns `undefined`. Only an exact positive refusal read can recover a
 lost acknowledgement. Invalid inputs, missing evidence, a failed integrity
-check or an uncertain result leave the application hold in place. If
-approval won, recover its actual key and use `declineReady` for unused
-work or reconcile a claim.
+check or an uncertain result leave the application hold in place.
 
 Before accepting a refusal, recheck the independent owner and business
 records. In one application transaction record the matching terminal ID
@@ -295,10 +293,28 @@ operation. This local decision cannot advance the controller revision,
 settle a controller ticket or cover a different journal. Keep both
 methods out of application RPC and dependency injection.
 
-Commit the local decision, its evidence and the exact guard identity
-together. If approval won, verify positive approval instead and retain
-the quota for that operation. After independently reading the committed
-decision, use a new checked observation of the same topology and release once.
+**If approval won**, another process committed `approve` while the guard
+was active. The controller guard protects the accounting namespace. The
+application journal has its own writer transaction. Keep the scheduler
+lease throughout the following steps.
+
+1. Read `await store.journal.resolve(originalApproval.id)`. Verify
+   `store.matchesApproval(originalApproval, entry.key)` against the complete
+   independent intent. An absent entry cannot establish approval.
+2. Commit `approval-won`, the evidence, the guard identity and **both keys**
+   in the application transaction. Retain the quota. The original
+   `key = store.unapprovedKey(originalApproval)` and the approved
+   `entry.key` have different versions.
+3. Independently read that decision back. Release the guard once using
+   the original `key` from acquisition. Confirm the exact release as below.
+4. Only then, for unused work still in `ready`, call
+   `store.declineReady({ authority, key: entry.key, approval: originalApproval })`.
+   Only `true` permits consuming the local hold. Reconcile a started entry
+   separately. The journal verifies the full approval. The controller
+   independently rejects the original refusal key even without a reservation.
+
+For either decision, use a new checked observation of the same topology
+after the local commit. The release key always comes from acquisition.
 
 ```ts
 await authority.guardStorageDecline({
@@ -431,6 +447,15 @@ recheck the original key, state, quota and binding, then consume the hold
 exactly once. On `false` or error retain the hold. Never infer refusal from
 an absent object, a timeout or a journal restored from an earlier snapshot.
 
+While a decline guard is active, withdrawal cannot proceed. After a
+confirmed release, the private status supplies `declineAfterMs`. The SDK
+and controller require the owner's observation to start strictly later
+than this timestamp. A shared scan that began earlier, even in the release
+millisecond, is too old. Compare the owner's `measuredAt` with its own
+timestamp. If the guard changes during the final business read, the SDK
+stops before changing the ready entry. Check the current journal and
+controller records before deciding whether a fresh observation is safe.
+
 Withdrawal races `claim` in the same SQLite transaction. If withdrawal wins,
 `resolve` returns `withdrawn` permanently. This alone cannot release quota.
 The controller checks the existing lease and the proof committed at reservation,
@@ -440,6 +465,12 @@ submit or claim cannot reopen the ID. Checking a withdrawn key again reads
 the acknowledgement without repeating the request. Started work, changed
 owners, missing acknowledgements and older leases without the withdrawal
 commitment require separate review.
+
+The local withdrawal and owner acknowledgement are separate commits.
+If the owner refuses after the journal has already changed to `withdrawn`,
+keep the quota and the permanent block on dispatch. Never restore `ready`
+or resend the settlement. A lost reply can be confirmed by reading the
+exact acknowledgement through `declineReady` again.
 
 ### Emergency recovery under a new execution grant
 

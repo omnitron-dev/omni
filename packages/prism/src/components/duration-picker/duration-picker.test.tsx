@@ -10,7 +10,7 @@
 import { useState } from 'react';
 
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 import { DurationPicker } from './duration-picker.js';
@@ -129,7 +129,7 @@ describe('DurationPicker custom mode', () => {
     expect(screen.getByRole('button', { name: 'Custom' })).toHaveAttribute('aria-pressed', 'true');
   });
 
-  it('lets the field be empty without emitting, and restores it on blur', async () => {
+  it('keeps an empty amount invalid when leaving the field', async () => {
     const user = userEvent.setup();
     render(<Controlled initial={3 * HOUR} />);
 
@@ -143,7 +143,81 @@ describe('DurationPicker custom mode', () => {
     expect(screen.getByTestId('value')).toHaveTextContent(String(3 * HOUR));
 
     await user.tab();
+    expect(amount).toHaveValue(null);
+    expect(amount).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter a whole number from 1 to 9999.');
+  });
+
+  it('blocks stale confirmations through unit changes and restores validity on correction or preset choice', async () => {
+    const user = userEvent.setup();
+    const emit = vi.fn();
+    function Form() {
+      const [value, setValue] = useState<number | null>(3 * HOUR);
+      const [valid, setValid] = useState(true);
+      return <>
+        <DurationPicker value={value} onChange={next => { emit(next); setValue(next); }} onValidityChange={setValid}
+          labels={{ title: 'Срок', presets: { permanent: 'Бессрочно', '1d': 'Сутки' }, amount: 'Количество',
+            days: 'Дни', unit: 'Единица', invalidAmount: 'Введите целое число от 1 до 9999.' }} />
+        <button disabled={!valid}>Confirm</button>
+      </>;
+    }
+    render(<Form />);
+    const amount = screen.getByRole('spinbutton', { name: 'Количество' });
+    const confirm = screen.getByRole('button', { name: 'Confirm' });
+    for (const value of ['1.5', '10000', '0', '-2', '1e2', '']) {
+      fireEvent.change(amount, { target: { value } });
+      expect(confirm).toBeDisabled();
+      expect(amount).toBeInvalid();
+      expect(amount).toHaveAccessibleDescription('Введите целое число от 1 до 9999.');
+    }
+    await user.click(screen.getByRole('combobox', { name: 'Единица' }));
+    await user.click(screen.getByRole('option', { name: 'Дни' }));
+    expect(confirm).toBeDisabled();
+    expect(emit).not.toHaveBeenCalled();
+    fireEvent.change(amount, { target: { value: '9999' } });
+    expect(emit).toHaveBeenCalledExactlyOnceWith(9999 * DAY);
+    expect(confirm).toBeEnabled();
+    expect(amount).toBeValid();
+    expect(screen.queryByRole('alert')).toBeNull();
+    await user.clear(amount);
+    expect(confirm).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Сутки' }));
+    expect(confirm).toBeEnabled();
+    expect(emit).toHaveBeenLastCalledWith(DAY);
+    await user.click(screen.getByRole('button', { name: 'Бессрочно' }));
+    expect(emit).toHaveBeenLastCalledWith(null);
+  });
+
+  it('reports each validity transition once to the latest inline callback', () => {
+    const reported = vi.fn();
+    function Form({ revision }: { revision: number }) {
+      const [, setForm] = useState({ valid: true });
+      return <DurationPicker value={3 * HOUR} onChange={() => {}} onValidityChange={valid => {
+        reported(revision, valid);
+        if (reported.mock.calls.length < 4) setForm(previous => ({ ...previous, valid }));
+      }} />;
+    }
+    const { rerender } = render(<Form revision={1} />);
+    rerender(<Form revision={2} />);
+    fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '' } });
+    rerender(<Form revision={3} />);
+    fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '3' } });
+    expect(reported.mock.calls).toEqual([[1, true], [2, false], [3, true]]);
+  });
+
+  it('replaces the draft on an external reset without rounding unrepresentable values', () => {
+    const valid = vi.fn();
+    const props = { onChange: vi.fn(), onValidityChange: valid };
+    const { rerender } = render(<DurationPicker {...props} value={1.5 * HOUR} />);
+    expect(screen.getByRole('spinbutton', { name: 'Amount' })).toHaveValue(1.5);
+    expect(valid).toHaveBeenLastCalledWith(false);
+    rerender(<DurationPicker {...props} value={null} />);
+    expect(valid).toHaveBeenLastCalledWith(true);
+    expect(screen.queryByRole('spinbutton')).toBeNull();
+    rerender(<DurationPicker {...props} value={3 * DAY} />);
     expect(screen.getByRole('spinbutton')).toHaveValue(3);
+    expect(screen.getByRole('combobox', { name: 'Time unit' })).toHaveTextContent('days');
+    expect(props.onChange).not.toHaveBeenCalled();
   });
 
   it('accepts a retyped amount instead of appending to the old one', async () => {

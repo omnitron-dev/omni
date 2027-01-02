@@ -7,7 +7,7 @@
  * Value is in seconds; `null` represents permanent/indefinite duration.
  */
 
-import { useCallback, useMemo, useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 
 import Box from '@mui/material/Box';
 import MenuItem from '@mui/material/MenuItem';
@@ -17,8 +17,6 @@ import ToggleButton from '@mui/material/ToggleButton';
 import ToggleButtonGroup from '@mui/material/ToggleButtonGroup';
 import Typography from '@mui/material/Typography';
 import { alpha, useTheme } from '@mui/material/styles';
-
-import type { SelectChangeEvent } from '@mui/material/Select';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -33,7 +31,7 @@ type TimeUnit = 'hours' | 'days' | 'weeks';
 interface Preset {
   label: string;
   value: number | null; // seconds, null = permanent
-  key: string;
+  key: '1h' | '6h' | '1d' | '7d' | '30d' | 'permanent';
 }
 
 const PRESETS: Preset[] = [
@@ -62,6 +60,13 @@ export interface DurationPickerLabels {
   title?: string;
   /** Custom button label. @default 'Custom' */
   custom?: string;
+  /** Preset captions keyed by duration, including the indefinite option. */
+  presets?: Partial<Record<Preset['key'], string>>;
+  /** Accessible names for the custom amount and time unit. */
+  amount?: string;
+  unit?: string;
+  /** Visible error for an empty or invalid amount. */
+  invalidAmount?: string;
   /** Time unit labels. */
   hours?: string;
   days?: string;
@@ -73,6 +78,8 @@ export interface DurationPickerProps {
   value: number | null;
   /** Called when duration changes. */
   onChange: (seconds: number | null) => void;
+  /** Disable confirmation while false. An invalid draft emits no duration, including on blur. */
+  onValidityChange?: (valid: boolean) => void;
   /** Component size. @default 'small' */
   size?: 'small' | 'medium';
   /** Disable all interactions. */
@@ -95,114 +102,84 @@ function resolveActiveKey(value: number | null): string {
 function decomposeSeconds(seconds: number): { amount: number; unit: TimeUnit } {
   if (seconds > 0 && seconds % WEEK === 0) return { amount: seconds / WEEK, unit: 'weeks' };
   if (seconds > 0 && seconds % DAY === 0) return { amount: seconds / DAY, unit: 'days' };
-  return { amount: Math.max(1, Math.round(seconds / HOUR)), unit: 'hours' };
+  return { amount: seconds / HOUR, unit: 'hours' };
 }
 
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
 
-export function DurationPicker({ value, onChange, size = 'small', disabled = false, labels }: DurationPickerProps) {
+const MAX_AMOUNT = 9999;
+
+function validAmount(text: string) {
+  return /^\d+$/.test(text) && Number(text) >= 1 && Number(text) <= MAX_AMOUNT;
+}
+
+function initialDraft(value: number | null) {
+  const custom = resolveActiveKey(value) === CUSTOM_KEY;
+  const { amount, unit } = custom && value !== null ? decomposeSeconds(value) : { amount: 1, unit: 'hours' as const };
+  return { custom, text: String(amount), unit };
+}
+
+export function DurationPicker({ value, onChange, onValidityChange, size = 'small', disabled = false, labels }: DurationPickerProps) {
   const theme = useTheme();
-
-  const presetKey = useMemo(() => resolveActiveKey(value), [value]);
-
-  /**
-   * Whether the operator chose "Custom", as opposed to landing on a value
-   * that happens not to match a preset.
-   *
-   * It has to be remembered rather than derived, because the two are not the
-   * same question and the value cannot answer the first one. Deriving it made
-   * the Custom button unusable in its default state: clicking it emitted
-   * 1 hour, 1 hour IS the `1h` preset, so the very next render resolved the
-   * mode back to `1h` and the custom row never appeared. The same collision
-   * swallowed "24 hours", "1 week" and "7 days".
-   */
-  const [customChosen, setCustomChosen] = useState(() => presetKey === CUSTOM_KEY);
-
-  // A value outside every preset is custom whoever set it — including a
-  // parent that set it directly.
-  const activeKey = customChosen || presetKey === CUSTOM_KEY ? CUSTOM_KEY : presetKey;
-
-  // Local state for custom input — only used when custom is active
-  const [customAmount, setCustomAmount] = useState<number>(() => {
-    if (activeKey === CUSTOM_KEY && value !== null && value > 0) {
-      return decomposeSeconds(value).amount;
+  const errorId = useId();
+  const input = useRef<HTMLInputElement>(null);
+  const published = useRef(value);
+  const reported = useRef<boolean | undefined>(undefined);
+  const [draft, setDraft] = useState(() => initialDraft(value));
+  // Keep "24 hours" editable when the parent echoes the 1d preset. A new
+  // value from outside the picker, however, replaces the whole draft.
+  useLayoutEffect(() => {
+    if (!Object.is(published.current, value)) {
+      published.current = value;
+      setDraft(initialDraft(value));
     }
-    return 1;
-  });
-  const [customUnit, setCustomUnit] = useState<TimeUnit>(() => {
-    if (activeKey === CUSTOM_KEY && value !== null && value > 0) {
-      return decomposeSeconds(value).unit;
+  }, [value]);
+
+  const activeKey = draft.custom ? CUSTOM_KEY : resolveActiveKey(value);
+  const invalid = draft.custom && !validAmount(draft.text);
+  const error = labels?.invalidAmount ?? 'Enter a whole number from 1 to 9999.';
+  // Commit validity alongside the edit, before another key can submit the form.
+  useLayoutEffect(() => {
+    input.current?.setCustomValidity(invalid ? error : '');
+    // A parent updating its form object may create a fresh callback on each render.
+    if (!onValidityChange) reported.current = undefined;
+    else if (reported.current !== !invalid) {
+      reported.current = !invalid;
+      onValidityChange(!invalid);
     }
-    return 'hours';
-  });
+  }, [invalid, error, onValidityChange]);
 
-  /**
-   * What the amount field currently shows, which is not always a number.
-   *
-   * Deriving the field's contents from the numeric amount meant an empty
-   * field was impossible: clearing it parsed as NaN, fell back to 1, and
-   * re-rendered as "1" — so typing "3" produced "13" and typing "24"
-   * produced "124". Replacing the amount required selecting it first, which
-   * nothing tells the operator to do. The text is held separately so the
-   * field can be transiently empty; only a positive number is emitted.
-   */
-  const [customText, setCustomText] = useState<string>(() => String(customAmount));
+  function publish(seconds: number | null) {
+    published.current = seconds;
+    onChange(seconds);
+  }
 
-  const isCustom = activeKey === CUSTOM_KEY;
+  function edit(text: string, unit: TimeUnit) {
+    setDraft({ text, unit, custom: true });
+    // Neither blur nor a unit change may revive a previously valid amount.
+    if (validAmount(text)) publish(Number(text) * UNIT_SECONDS[unit]);
+  }
 
-  // ------- Handlers -------
-
-  const handlePresetChange = useCallback(
-    (_: React.MouseEvent<HTMLElement>, newKey: string | null) => {
-      if (newKey === null) return; // MUI fires null on deselect — ignore
-      if (newKey === CUSTOM_KEY) {
-        // Switch to custom — emit current custom values
-        setCustomChosen(true);
-        onChange(customAmount * UNIT_SECONDS[customUnit]);
-        return;
-      }
-      const preset = PRESETS.find((p) => p.key === newKey);
-      if (preset) {
-        setCustomChosen(false);
-        onChange(preset.value);
-      }
-    },
-    [onChange, customAmount, customUnit]
-  );
-
-  const handleCustomAmountChange = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
-      const text = e.target.value;
-      setCustomText(text);
-
-      const parsed = parseInt(text, 10);
-      if (!Number.isFinite(parsed) || parsed <= 0) return; // not a duration yet
-      setCustomAmount(parsed);
-      onChange(parsed * UNIT_SECONDS[customUnit]);
-    },
-    [onChange, customUnit]
-  );
-
-  /** Put a readable number back once the operator leaves an empty field. */
-  const handleCustomAmountBlur = useCallback(() => {
-    setCustomText(String(customAmount));
-  }, [customAmount]);
-
-  const handleCustomUnitChange = useCallback(
-    (e: SelectChangeEvent<TimeUnit>) => {
-      const unit = e.target.value as TimeUnit;
-      setCustomUnit(unit);
-      onChange(customAmount * UNIT_SECONDS[unit]);
-    },
-    [onChange, customAmount]
-  );
+  function handlePresetChange(_: React.MouseEvent<HTMLElement>, newKey: string | null) {
+    if (newKey === CUSTOM_KEY) {
+      edit(draft.text, draft.unit);
+      return;
+    }
+    const preset = PRESETS.find((p) => p.key === newKey);
+    if (preset) {
+      setDraft({ ...draft, custom: false });
+      publish(preset.value);
+    }
+  }
 
   // ------- Styles -------
 
   const toggleSx = {
     '& .MuiToggleButton-root': {
+      maxWidth: '100%',
+      overflowWrap: 'anywhere',
       px: size === 'small' ? 1.25 : 1.75,
       py: size === 'small' ? 0.5 : 0.75,
       fontSize: size === 'small' ? '0.8125rem' : '0.875rem',
@@ -226,7 +203,7 @@ export function DurationPicker({ value, onChange, size = 'small', disabled = fal
   };
 
   return (
-    <Box>
+    <Box sx={{ minWidth: 0 }}>
       <Typography
         variant="caption"
         sx={{
@@ -240,6 +217,7 @@ export function DurationPicker({ value, onChange, size = 'small', disabled = fal
       </Typography>
 
       <ToggleButtonGroup
+        aria-label={labels?.title ?? 'Duration'}
         exclusive
         value={activeKey}
         onChange={handlePresetChange}
@@ -247,6 +225,7 @@ export function DurationPicker({ value, onChange, size = 'small', disabled = fal
         disabled={disabled}
         sx={{
           ...toggleSx,
+          maxWidth: '100%',
           flexWrap: 'wrap',
           gap: 0.5,
           '& .MuiToggleButtonGroup-grouped': {
@@ -270,45 +249,55 @@ export function DurationPicker({ value, onChange, size = 'small', disabled = fal
       >
         {PRESETS.map((preset) => (
           <ToggleButton key={preset.key} value={preset.key}>
-            {preset.label}
+            {labels?.presets?.[preset.key] ?? preset.label}
           </ToggleButton>
         ))}
         <ToggleButton value={CUSTOM_KEY}>{labels?.custom ?? 'Custom'}</ToggleButton>
       </ToggleButtonGroup>
 
       {/* Custom duration input row */}
-      {isCustom && (
+      {draft.custom && (
         <Box
           sx={{
             mt: 1.25,
             display: 'flex',
+            flexWrap: 'wrap',
             alignItems: 'center',
             gap: 1,
           }}
         >
           <TextField
             type="number"
-            value={customText}
-            onChange={handleCustomAmountChange}
-            onBlur={handleCustomAmountBlur}
+            value={draft.text}
+            inputRef={input}
+            required
+            error={invalid}
+            onChange={(event) => edit(event.target.value, draft.unit)}
             disabled={disabled}
             size={size}
             slotProps={{
-              htmlInput: { min: 1, max: 9999, style: { textAlign: 'center' } },
+              htmlInput: { min: 1, max: MAX_AMOUNT, step: 1, style: { textAlign: 'center' },
+                'aria-label': labels?.amount ?? 'Amount', 'aria-describedby': invalid ? errorId : undefined },
             }}
-            sx={{ width: 80 }}
+            sx={{ width: '6.5rem', maxWidth: '100%' }}
           />
           <Select<TimeUnit>
-            value={customUnit}
-            onChange={handleCustomUnitChange}
+            value={draft.unit}
+            onChange={(event) => edit(draft.text, event.target.value as TimeUnit)}
+            inputProps={{ 'aria-label': labels?.unit ?? 'Time unit' }}
             disabled={disabled}
             size={size}
-            sx={{ minWidth: 100 }}
+            sx={{ minWidth: 'min(100%, 6.25rem)', maxWidth: '100%' }}
           >
             <MenuItem value="hours">{labels?.hours ?? 'hours'}</MenuItem>
             <MenuItem value="days">{labels?.days ?? 'days'}</MenuItem>
             <MenuItem value="weeks">{labels?.weeks ?? 'weeks'}</MenuItem>
           </Select>
+          {invalid && (
+            <Typography id={errorId} role="alert" variant="caption" color="error" sx={{ width: '100%', overflowWrap: 'anywhere' }}>
+              {error}
+            </Typography>
+          )}
         </Box>
       )}
     </Box>

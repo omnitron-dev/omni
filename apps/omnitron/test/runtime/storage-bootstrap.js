@@ -70,7 +70,7 @@ try {
   assert.equal(view.state, 'observed');
   assert.equal(view.minimumMarginBytes, 4 * GiB);
   assert.equal(view.writeVerified, false);
-  const { journal, claimDispatches, recovery } = await verifyStorageJobs(StorageAdmission, batches, grant);
+  const { journal, claimDispatches, recovery, retained } = await verifyStorageJobs(StorageAdmission, batches, grant);
   if (requireJournal) assert.equal(journal, 'verified');
 
   const source = path.join(temp, 'source'), root = path.join(temp, 'installed');
@@ -218,7 +218,7 @@ try {
   assert.deepEqual(events, ['closed']);
   console.log(JSON.stringify({ test: 'installed-storage-bootstrap', commit: build.commit, artifactSha256,
     treeSha256: evidence.treeSha256, confirmed: true, explicitAlias: true,
-    revokedAfterStart: true, rejectedChangedBytes: true, peakBoundary: true, journal, claimDispatches, recovery }));
+    revokedAfterStart: true, rejectedChangedBytes: true, peakBoundary: true, journal, claimDispatches, recovery, retained }));
 } finally {
   await fs.rm(temp, { recursive: true, force: true });
 }
@@ -383,7 +383,68 @@ async function verifyStorageJobs(StorageAdmission, batches, grant) {
     assert.equal(dispatches, 1);
   } finally { reopened.close(); }
   const recovery = await verifyAssignedRecovery({ batches, owner, grant, scope, policy, approvalFor, digest });
-  return { journal: 'verified', claimDispatches: dispatches, recovery };
+  const retained = await verifyRetainedCommit({ batches, owner, grant, policy, approvalFor });
+  return { journal: 'verified', claimDispatches: dispatches, recovery, retained };
+}
+
+// Exercise the published journal with an older, already settled receipt.
+// Losing its reply must not force a second write or invalidate the next page.
+async function verifyRetainedCommit({ batches, owner, grant, policy, approvalFor }) {
+  const { DaemonStateStore } = await load('daemon/daemon-state-store.service');
+  const { mock } = await import('node:test');
+  const previous = grant(10), successor = grant(11);
+  const pinned = { ...policy, expectedOwner: previous, retainCommit: true };
+  const approval = approvalFor(pinned);
+  const effects = new Map();
+  const options = { file: path.join(temp, 'retained.sqlite'), policy: pinned, integrityKey: randomBytes(32),
+    async execute(key) {
+      assert(!effects.has(key.id));
+      effects.set(key.id, { ...key, outcome: 'committed' });
+    },
+    async readReceipt(key) { return effects.get(key.id); } };
+  const database = path.join(temp, 'retained-owner.sqlite');
+  let ledger, journal, settlements = 0;
+  async function reopen(identity, create = false) {
+    journal?.close();
+    await ledger?.dispose();
+    ledger = new DaemonStateStore({ info() {} }, database);
+    journal = batches.openStorageJournal({ ...options, create });
+    return owner(ledger, identity);
+  }
+  mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  try {
+    const first = await reopen(previous, true);
+    const key = journal.approve(approval);
+    const jobs = batches.bindStorageJob(first, pinned, journal.journal);
+    const settle = first.settleStorage.bind(first);
+    first.settleStorage = async request => {
+      if (++settlements === 2) {
+        const proof = await journal.readCommitted({ authority: first, key, approval });
+        assert.equal(proof?.settledRevision, 1);
+      }
+      await settle(request);
+      if (settlements === 1) throw Error('Lost settlement response');
+    };
+    assert.deepEqual(await jobs.run(key.id), { state: 'reconcile', batch: key.id });
+    mock.timers.tick(1);
+    const second = journal.approve(approvalFor(pinned, 'page-2', 1));
+    assert.deepEqual(await jobs.run(second.id), { state: 'committed', batch: second.id });
+    const authority = await reopen(successor);
+    const inspect = { authority, key, approval, successor };
+    const receipt = { key, outcome: 'committed', settledRevision: 1, successor };
+    assert.deepEqual(await journal.readCommitted(inspect), { ...receipt, ...approval.evidence });
+    await authority.acknowledgeStorageCommit(receipt);
+    const again = await reopen(successor);
+    await again.acknowledgeStorageCommit(receipt);
+    assert.equal(await journal.readCommitted({ ...inspect, authority: again }), undefined);
+    assert.equal(settlements, 2);
+    assert.equal(effects.size, 2);
+    return { dispatches: effects.size, settlements, acknowledged: key.id };
+  } finally {
+    mock.timers.reset();
+    journal?.close();
+    await ledger?.dispose();
+  }
 }
 
 // Use separate SQLite files for the controller and trusted scheduler. Discard both

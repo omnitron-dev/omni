@@ -61,6 +61,7 @@ export function checkPolicy(policy: StorageJobPolicy) {
   const { project, stack, job, expectedOwner, destinations, maxScratchBytes } = policy;
   if (
     ![project, stack, job].every(identifier) ||
+    (policy.retainCommit !== undefined && policy.retainCommit !== true) ||
     typeof expectedOwner !== 'string' ||
     !expectedOwner ||
     (maxScratchBytes !== undefined && !positive(maxScratchBytes)) ||

@@ -6,7 +6,7 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { checkPolicy, identifier as id, positive as validSize, roleOf, storageRecoveryDigest, storageSuccessor, storageTopology, storageUuid } from './storage-job-policy.js';
 import type { IOmnitronInfraService } from './dto/services.js';
-import type { StorageDeclineRelease, StorageRecovery, StorageRecoveryPermit, StorageStatus } from './dto/storage.js';
+import type { StorageCommitReceipt, StorageDeclineRelease, StorageRecovery, StorageRecoveryPermit, StorageStatus } from './dto/storage.js';
 import type {
   StorageJobEntry,
   StorageJobJournal,
@@ -76,6 +76,13 @@ export interface StorageJournalCapacity {
   settlementReserveBytes: number;
   quotaBytes: number;
 }
+export interface StorageCommitReadOptions {
+  authority: Pick<IOmnitronInfraService, 'storageStatus'>;
+  key: Readonly<StorageJobKey>;
+  approval: Readonly<StorageApproval>;
+  /** Explicitly named current grant after loss of the original owner. */
+  successor?: string;
+}
 export interface StorageDeclineOptions {
   authority: Pick<IOmnitronInfraService, 'observeStorage' | 'storageStatus' | 'settleStorage'>;
   key: Readonly<StorageJobKey>;
@@ -108,6 +115,10 @@ export interface TrustedJournal {
     key: Readonly<StorageJobKey>,
     approval: Readonly<StorageApproval>
   ): Readonly<{ deadlineMs: number; dispatched: boolean }> | undefined;
+  /** Read a retained ordinary settlement without consuming it or claiming work. */
+  readCommitted(
+    options: StorageCommitReadOptions
+  ): Promise<Readonly<StorageCommitReceipt & { proofSha256: string; review: string }> | undefined>;
   /** Read an unresolved, evidenced obligation without issuing, claiming or settling it. */
   readObligation(
     id: string,
@@ -165,6 +176,7 @@ function normalize(input: StorageJobPolicy) {
       'expectedOwner',
       'destinations',
       ...(scratch === undefined ? [] : ['maxScratchBytes']),
+      ...(input.retainCommit === true ? ['retainCommit'] : []),
     ])
   );
   const { project, stack, job, expectedOwner: owner } = input;
@@ -174,7 +186,9 @@ function normalize(input: StorageJobPolicy) {
     const { service, role, containerId, startedAt, mount, maxBytes } = d;
     return { service, role, containerId, startedAt, mount, maxBytes };
   });
-  return { project, stack, job, owner, pins, scratch };
+  // Bind the opt-in to both the journal seal and the job version. Keep the
+  // canonical bytes of existing policies unchanged.
+  return { project, stack, job, owner, pins, scratch, ...(input.retainCommit && { retainCommit: true as const }) };
 }
 function physical(path: string, directory = false) {
   const st = lstatSync(path, { bigint: true });
@@ -224,7 +238,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
       options.integrityKey.byteLength === 32
   );
   const policy = normalize(options.policy);
-  const { project, stack, job, owner, pins, scratch } = policy;
+  const { project, stack, job, owner, pins, scratch, retainCommit } = policy;
   const policyHash = digest(['storage-policy/1', policy]);
   const parent = physical(dirname(file), true);
   for (const suffix of ['-journal', '-wal', '-shm']) {
@@ -596,6 +610,17 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     };
   }
   const journal: StorageJobJournal = {
+    ...(retainCommit && { retainCommit }),
+    hasCommitEvidence(input) {
+      if (!retainCommit) return false;
+      const key = verifiedKey(input);
+      if (!key) return false;
+      return transaction(false, () => {
+        const { row } = read(key.id);
+        return !!row?.evidence && !row.unapproved && row.expires !== false && same(key, keyOf(key.id, row)) &&
+          sha(row.evidence.proofSha256) && sha(row.evidence.review);
+      });
+    },
     withdrawalDigest,
     async resolve(businessId) {
       if (!id(businessId)) return undefined;
@@ -682,6 +707,71 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     return snapshot;
   }
 
+  const readCommitted: TrustedJournal['readCommitted'] = async input => {
+    if (!retainCommit) return undefined;
+    try {
+      const { authority, successor } = input;
+      const key = verifiedKey(input.key);
+      if (!key || (successor !== undefined && !storageSuccessor(owner, successor))) return undefined;
+      const row = matchedRow(input.approval, key);
+      if (!row?.evidence || typeof row.expires !== 'string' || new Date(row.expires).toISOString() !== row.expires ||
+          row.dispatched !== true || row.settling !== true || row.outcome !== 'committed' || row.rollback !== false)
+        return undefined;
+
+      // Read the independent transaction directly. journal.receipt can write
+      // a newly observed outcome and is deliberately not used by this reader.
+      const effect = { ...key, outcome: 'committed' as const };
+      const matchesEffect = async () => {
+        const proof = await readReceipt(key);
+        return exact(proof, Object.keys(effect)) && same(proof, effect);
+      };
+      const confirmation: StorageCommitReceipt = { key, outcome: 'committed', settledRevision: key.revision + 1,
+        ...(successor && { successor }) };
+      // The controller checks the current grant on both exact-key lookups.
+      // A new observation here could supersede another job's settlement sample.
+      const status = () => authority.storageStatus({ project, stack, job, commitKey: key,
+        ...(successor && { commitSuccessor: successor }) });
+      // A later reservation or settlement is independent. Its ticket and
+      // topology are not proof of the earlier effect, even under the same ID.
+      const confirms = (s: StorageStatus) => {
+        const { commitReceipt, outstanding: ticket, revision, recovered } = s;
+        if (!Number.isSafeInteger(revision) || revision < confirmation.settledRevision ||
+            !id(s.lastCommitted) || (revision === confirmation.settledRevision && s.lastCommitted !== key.id) ||
+            typeof s.submitted !== 'boolean' || !commitReceipt ||
+            !exact(commitReceipt, Object.keys(confirmation)) || !same(verifiedKey(commitReceipt.key), key) ||
+            !same(commitReceipt, confirmation)) return false;
+        if (recovered !== undefined && (ticket !== undefined || recovered.id === key.id ||
+            recovered.id !== s.lastCommitted || recovered.revision !== revision - 1 ||
+            recovered.project !== project || recovered.stack !== stack || recovered.job !== job ||
+            recovered.outcome !== 'committed' || !sha(recovered.version) || !sha(recovered.fenceDigest) ||
+            !storageSuccessor(recovered.owner, recovered.successor) ||
+            (recovered.permitDigest !== undefined && !sha(recovered.permitDigest)))) return false;
+        if (s.declined !== undefined && (ticket !== undefined || recovered !== undefined || s.declined.id === key.id ||
+            !id(s.declined.id) || s.declined.revision !== revision - 1 || s.declined.project !== project ||
+            s.declined.stack !== stack || s.declined.job !== job || !sha(s.declined.version) ||
+            !sha(s.declined.withdrawalDigest) || revision === confirmation.settledRevision)) return false;
+        if (ticket === undefined) return !s.submitted;
+        return id(ticket.batch) && ticket.batch !== key.id && id(ticket.token) &&
+          ticket.project === project && ticket.stack === stack && ticket.job === job &&
+          (ticket.owner === owner || (successor !== undefined && ticket.owner === successor)) &&
+          ticket.revision === revision && Number.isFinite(Date.parse(ticket.expiresAt));
+      };
+      if (!await matchesEffect()) return undefined;
+      const before = await status();
+      if (!confirms(before)) return undefined;
+      const { revision, lastCommitted } = before;
+      if (!await matchesEffect()) return undefined;
+      const after = await status();
+      if (!confirms(after) || after.revision < revision ||
+          (after.revision === revision && after.lastCommitted !== lastCommitted) || input.successor !== successor ||
+          !same(verifiedKey(input.key), key) || !same(matchedRow(input.approval, key), row)) return undefined;
+      return Object.freeze({ ...confirmation, ...row.evidence });
+    } catch {
+      // Missing or malformed proofs never authorize replay, settlement or ACK.
+      return undefined;
+    }
+  };
+
   const readObligation: TrustedJournal['readObligation'] = async (businessId, authority) => {
     if (!id(businessId)) return undefined;
     const load = () => transaction(false, () => read(businessId).row);
@@ -694,6 +784,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     const { outstanding: ticket, submitted } = current;
     if (!ticket || typeof submitted !== 'boolean' || !id(ticket.token) || current.revision !== key.revision ||
         current.lastCommitted === businessId || current.recovered !== undefined || current.declined !== undefined ||
+        current.outstandingRetainCommit !== retainCommit ||
         current.outstandingVersionDigest !== createHash('sha256').update(key.version).digest('hex') ||
         current.withdrawalDigest !== withdrawalDigest(key) ||
         !same(ticket, { ...scope, batch: businessId, revision: key.revision, owner, token: ticket.token,
@@ -702,13 +793,15 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     // both stores must agree. Expiry never erases or renews this debt.
     const deadlineMs = Date.parse(ticket.expiresAt);
     if (!Number.isFinite(deadlineMs) || new Date(deadlineMs).toISOString() !== ticket.expiresAt ||
-        (row.expires !== null && (!submitted || ticket.expiresAt !== row.expires)) ||
-        !await observe(authority, owner, current) ||
+        (row.expires !== null && (!submitted || ticket.expiresAt !== row.expires))) return undefined;
+    const sample = await observe(authority, owner, current);
+    if (!sample || (retainCommit && sample.commitReceipts !== true) ||
         !same(await authority.storageStatus(scope), current) || !same(load(), row)) return undefined;
     return {
       ...entry, state: row.expires === null ? 'ready' : 'started', submitted, deadlineMs,
       proofSha256: row.evidence.proofSha256, review: row.evidence.review,
       policy: { ...scope, expectedOwner: owner, destinations: structuredClone(pins),
+        ...(retainCommit && { retainCommit }),
         ...(scratch === undefined ? {} : { maxScratchBytes: scratch }) },
     };
   };
@@ -854,6 +947,6 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
   return Object.freeze({ journal: Object.freeze(journal), approve,
     unapprovedKey: (input: Readonly<StorageApproval>) => declinedIntent(input).result.key,
     declineUnapproved, readUnapprovedDecline,
-    matchesApproval, readClaim, readObligation,
+    matchesApproval, readClaim, readCommitted, readObligation,
     declineReady, recoverCommitted, capacity, close });
 }

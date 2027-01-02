@@ -7,10 +7,11 @@ import type { StorageBatch, StorageJobKey, StoragePressure, StorageReservation, 
 export {
   openStorageJournal, StorageJournalFullError, type StorageApproval, type StorageUnapprovedDecline, type StorageJournalOptions,
   type StorageJournalCapacity, type StorageDeclineOptions, type StorageRecoveryOptions, type StorageObligation, type TrustedJournal,
+  type StorageCommitReadOptions,
 } from './storage-journal.js';
 export type {
   StorageDeclineGuard, StorageDeclineGuardRequest, StorageDeclineRelease, StorageJobKey, StorageRecovery,
-  StorageRecoveryPermit, StorageRecoveryReceipt, StorageRecoveryGuardRequest,
+  StorageRecoveryPermit, StorageRecoveryReceipt, StorageRecoveryGuardRequest, StorageCommitReceipt,
 } from './dto/storage.js';
 /** Compare the physical destinations of an observation with the owner's guard. */
 export { storageTopology };
@@ -23,17 +24,18 @@ export type StorageBatchResult = StoragePressure | { state: Outcome | 'reconcile
 
 // The lease deliberately does not contain the business version or the
 // withdrawal commitment. Read back what the owner actually persisted.
-function binding(version: string | undefined, withdrawal: string | undefined, snapshot: StorageSnapshot) {
+function binding(version: string | undefined, withdrawal: string | undefined, snapshot: StorageSnapshot, retain?: true) {
   if (version === undefined) return undefined;
-  return { version: createHash('sha256').update(version).digest('hex'), withdrawal, topology: storageTopology(snapshot) };
+  return { version: createHash('sha256').update(version).digest('hex'), withdrawal, topology: storageTopology(snapshot), retain };
 }
 type Binding = ReturnType<typeof binding>;
 
 function bound(status: StorageStatus, ticket: StorageReservation, expectedSubmission: boolean, pin: Binding) {
   return status.submitted === expectedSubmission && status.revision === ticket.revision && same(status.outstanding, ticket) &&
+    (!pin?.retain || (typeof pin.withdrawal === 'string' && /^[a-f0-9]{64}$/.test(pin.withdrawal))) &&
     (!pin || (status.lastCommitted !== ticket.batch && status.recovered === undefined && status.declined === undefined &&
       status.outstandingVersionDigest === pin.version && status.withdrawalDigest === pin.withdrawal &&
-      status.outstandingTopology === pin.topology));
+      status.outstandingRetainCommit === pin.retain && status.outstandingTopology === pin.topology));
 }
 
 /** A submitted lease can expire while its outcome is unknown. Check current
@@ -45,7 +47,8 @@ async function settleSubmitted(owner: Owner, ticket: StorageReservation, outcome
   if (!bound(status, ticket, true, pin)) throw Error('Storage ticket changed');
   const snapshot = await owner.observeStorage();
   const now = Date.now();
-  if (snapshot.owner !== ticket.owner || !snapshot.id || snapshot.gaps.length || snapshot.writeVerified !== false ||
+  if ((pin?.retain && snapshot.commitReceipts !== true) ||
+      snapshot.owner !== ticket.owner || !snapshot.id || snapshot.gaps.length || snapshot.writeVerified !== false ||
       (pin && pin.topology !== storageTopology(snapshot)) ||
       !(Date.parse(snapshot.measuredAt) <= now && now < Date.parse(snapshot.expiresAt)))
     throw Error('Storage settlement changed');
@@ -60,17 +63,22 @@ export async function runStorageBatch(
   write: (batch: string, expiresAt: string) => Promise<Outcome | 'unknown'>,
 ): Promise<StorageBatchResult> {
   request = structuredClone(request);
-  const { project, stack, job, batch, jobVersion, withdrawalDigest } = request;
+  const { project, stack, job, batch, jobVersion, withdrawalDigest, retainCommit } = request;
+  if (retainCommit !== undefined && (retainCommit !== true || request.observedSettlement !== true ||
+      typeof jobVersion !== 'string' || !/^[a-f0-9]{64}$/.test(jobVersion) ||
+      typeof withdrawalDigest !== 'string' || !/^[a-f0-9]{64}$/.test(withdrawalDigest)))
+    return { state: 'reconcile', batch };
   const scope = { project, stack, job };
   const status = await owner.storageStatus(scope);
   if (status.outstanding) return { state: 'reconcile', batch: status.outstanding.batch };
   if (status.submitted !== false) return { state: 'reconcile', batch };
-  if (status.lastCommitted === batch) return { state: 'committed', batch };
+  if (status.lastCommitted === batch) return { state: retainCommit ? 'reconcile' : 'committed', batch };
   if (status.revision !== request.revision) return { state: 'paused_capacity', reason: 'changed', resource: job };
   const snapshot = await owner.observeStorage();
   if (withdrawalDigest !== undefined && (jobVersion === undefined || snapshot.readyDecline !== true))
     return { state: 'reconcile', batch };
-  const pin = binding(jobVersion, withdrawalDigest, snapshot);
+  if (retainCommit && snapshot.commitReceipts !== true) return { state: 'reconcile', batch };
+  const pin = binding(jobVersion, withdrawalDigest, snapshot, retainCommit);
   const decision = await owner.reserveStorage({ ...request, snapshot: snapshot.id });
   if (decision.state === 'paused_capacity') return decision;
   if (decision.state !== 'reserved') throw Error('Expected a fresh storage reservation');
@@ -119,6 +127,8 @@ type Destination = Omit<StorageBatch['volumes'][number], 'bytes'> & {
 
 export interface StorageJobPolicy extends StorageScope {
   expectedOwner: string;
+  /** Keep the same-owner settlement until the trusted scheduler confirms local persistence. */
+  retainCommit?: true;
   destinations: readonly (Destination & { maxBytes: number })[];
   maxScratchBytes?: number;
 }
@@ -135,7 +145,11 @@ export interface StorageJobReceipt extends StorageJobKey { outcome: Outcome }
 /** Private to the trusted scheduler. Each claim must be a durable, atomic
  * compare-and-set, including across workers and restarts. Never recycle IDs. */
 export interface StorageJobJournal {
+  /** This journal was initialized with the corresponding retention policy. */
+  readonly retainCommit?: true;
   resolve(id: string): Promise<StorageJobEntry | undefined>;
+  /** Verify the original approval evidence before requesting a retained settlement. */
+  hasCommitEvidence?(key: Readonly<StorageJobKey>): boolean;
   /** Public commitment for the owner's reservation. The journal retains the private proof. */
   withdrawalDigest?(key: Readonly<StorageJobKey>): string;
   /** Accept the immutable key once, ready -> started, only before expiry. */
@@ -169,13 +183,15 @@ function submitted(status: StorageStatus, key: StorageJobKey): status is Storage
 export function bindStorageJob(owner: Owner, policy: StorageJobPolicy, journal: StorageJobJournal) {
   const pinned = structuredClone(policy);
   checkPolicy(pinned);
-  const { project, stack, job, expectedOwner, destinations } = pinned;
+  const { project, stack, job, expectedOwner, destinations, retainCommit } = pinned;
+  if (journal.retainCommit !== retainCommit) throw Error('Storage journal settlement policy changed');
   const scope = Object.freeze({ project, stack, job });
 
   async function observe() {
     const snapshot = await owner.observeStorage();
     const now = Date.now();
-    if (snapshot.owner !== expectedOwner || !snapshot.id || snapshot.gaps.length || snapshot.writeVerified !== false ||
+    if ((retainCommit && snapshot.commitReceipts !== true) ||
+        snapshot.owner !== expectedOwner || !snapshot.id || snapshot.gaps.length || snapshot.writeVerified !== false ||
         !(Date.parse(snapshot.measuredAt) <= now && now < Date.parse(snapshot.expiresAt))) {
       throw Error('Storage owner or observation unavailable');
     }
@@ -219,6 +235,8 @@ export function bindStorageJob(owner: Owner, policy: StorageJobPolicy, journal: 
     if (current.revision !== key.revision + 1 || current.outstanding !== undefined || current.submitted !== false ||
         (current.lastCommitted !== undefined && !identifier(current.lastCommitted)) ||
         (current.lastCommitted === key.id) !== (proof.outcome === 'committed') ||
+        (retainCommit && proof.outcome === 'committed' &&
+          !same(current.commitReceipt, { key, outcome: 'committed', settledRevision: key.revision + 1 })) ||
         (proof.outcome === 'rolled-back' && !same(await journal.rollbackConfirmation(key.id), key))) return false;
     await observe();
     return true;
@@ -237,6 +255,7 @@ export function bindStorageJob(owner: Owner, policy: StorageJobPolicy, journal: 
           entry.volumes.length !== destinations.length ||
           (pinned.maxScratchBytes === undefined ? entry.scratchBytes !== undefined :
             entry.scratchBytes === undefined || !positive(entry.scratchBytes) || entry.scratchBytes > pinned.maxScratchBytes)) return pending;
+      if (retainCommit && (!/^[a-f0-9]{64}$/.test(version) || journal.hasCommitEvidence?.(key) !== true)) return pending;
       const volumes = destinations.map(pin => {
         const volume = entry.volumes.find(v => roleOf(pin, v));
         if (!volume || !matches(pin, volume) || !positive(volume.bytes) || volume.bytes > pin.maxBytes)
@@ -248,13 +267,13 @@ export function bindStorageJob(owner: Owner, policy: StorageJobPolicy, journal: 
       if (entry.state === 'started') {
         proof = await evidence(entry);
         if (!proof) return pending;
-        const status = await owner.storageStatus(scope);
+        const status = await owner.storageStatus(retainCommit ? { ...scope, commitKey: key } : scope);
         if (!status.outstanding)
           return await completed(entry, proof, status) ? { state: proof.outcome, batch: id } : pending;
         if (!repair || !submitted(status, key)) return pending;
         // Check the binding before consuming the only settlement attempt on recovery.
         const snapshot = await observe();
-        const pin = binding(/^[a-f0-9]{64}$/.test(version) ? version : undefined, journal.withdrawalDigest?.(key), snapshot);
+        const pin = binding(/^[a-f0-9]{64}$/.test(version) ? version : undefined, journal.withdrawalDigest?.(key), snapshot, retainCommit);
         if (!bound(status, status.outstanding, true, pin)) return pending;
         if (!await claimOutcome(entry, proof)) return pending;
         await settleSubmitted(client, status.outstanding, proof.outcome, pin);
@@ -263,6 +282,7 @@ export function bindStorageJob(owner: Owner, policy: StorageJobPolicy, journal: 
         const withdrawalDigest = journal.withdrawalDigest?.(key);
         const result = await runStorageBatch(client, {
           ...scope, batch: id, revision, expectedOwner, volumes, observedSettlement: true,
+          ...(retainCommit && { retainCommit }),
           ...(/^[a-f0-9]{64}$/.test(version) && { jobVersion: version }),
           ...(withdrawalDigest !== undefined && { withdrawalDigest }),
           ...(entry.scratchBytes !== undefined && { scratchBytes: entry.scratchBytes }),

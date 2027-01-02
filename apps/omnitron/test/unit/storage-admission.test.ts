@@ -66,6 +66,259 @@ function fixture(configure?: (snapshot: StorageSnapshot) => void) {
 }
 
 afterEach(() => { vi.useRealTimers(); });
+describe('retained storage commits', () => {
+  const version = 'e'.repeat(64), withdrawalDigest = 'f'.repeat(64);
+  const request = (snapshot: string, revision = 0) => ({
+    ...page(snapshot), batch: `page-${revision + 1}`, revision, observedSettlement: true as const,
+    retainCommit: true as const, jobVersion: version, withdrawalDigest,
+  });
+  const receipt = (revision = 0) => ({
+    key: { ...scope, id: `page-${revision + 1}`, owner: 'one', revision, version },
+    outcome: 'committed' as const, settledRevision: revision + 1,
+  });
+  const lookup = (service: StorageAdmission, revision = 0) =>
+    service.status({ ...scope, commitKey: receipt(revision).key }).commitReceipt;
+
+  async function reserve(service: StorageAdmission, revision = 0) {
+    vi.advanceTimersByTime(1);
+    const sample = await service.observe();
+    const decision = await service.reserve({ ...request(sample.id, revision), expectedOwner: sample.owner });
+    if (decision.state !== 'reserved') throw Error('Missing commit reservation');
+    return decision.reservation;
+  }
+
+  async function commit(service: StorageAdmission, revision = 0) {
+    const ticket = await reserve(service, revision);
+    if ((await service.submit(ticket)).state !== 'admitted') throw Error('Missing admission');
+    service.settle(ticket, 'committed', (await service.observe()).id);
+  }
+
+  function grants() {
+    const executor = randomUUID(), roots = 'a'.repeat(64);
+    const grant = (epoch: number, location = roots, instance: string = randomUUID()) => [instance, executor, epoch, location].join('/');
+    const owner = grant(16), successor = grant(17);
+    const saved = (revision = 0) => ({ ...receipt(revision), key: { ...receipt(revision).key, owner } });
+    return { owner, successor, grant, saved };
+  }
+
+  it('confirms a completed settlement across an owner crash only under the explicitly named successor', async () => {
+    const { service, open, params, wrote, db, collect } = fixture();
+    const { owner, successor, grant, saved } = grants();
+    params.owner = owner;
+    await commit(service);
+    await commit(service, 1);
+    const stale = new StorageAdmission(db, collect, () => owner);
+    const next = open(), key = saved().key;
+    const read = (commitSuccessor: string) => next.status({ ...scope, commitKey: key, commitSuccessor }).commitReceipt;
+    wrote.mockClear();
+    params.owner = successor;
+    expect(next.status({ ...scope, commitKey: key }).commitReceipt).toBeUndefined();
+    expect(() => next.acknowledgeCommit(saved())).toThrow();
+    expect(read(grant(18))).toBeUndefined();
+    expect(next.status({ ...scope, job: 'different', commitKey: key, commitSuccessor: successor }).commitReceipt).toBeUndefined();
+    const confirmation = { ...saved(), successor };
+    expect(read(successor)).toStrictEqual(confirmation);
+    expect(stale.status({ ...scope, commitKey: key }).commitReceipt).toEqual(saved());
+    expect(wrote).not.toHaveBeenCalled();
+    next.acknowledgeCommit(confirmation);
+    expect(db.kvGetSync('storage.batch.v1')).toMatchObject({ minimumEpoch: 17 });
+    open().acknowledgeCommit(confirmation);
+    expect(read(successor)).toBeUndefined();
+    expect(stale.status({ ...scope, commitKey: saved(1).key }).commitReceipt).toBeUndefined();
+    expect(() => stale.acknowledgeCommit(saved(1))).toThrow();
+    expect(() => next.assertDrained()).toThrow();
+    expect(next.status({ ...scope, commitKey: saved(1).key, commitSuccessor: successor }).commitReceipt)
+      .toStrictEqual({ ...saved(1), successor });
+    next.acknowledgeCommit({ ...saved(1), successor });
+    next.assertDrained();
+    params.owner = owner;
+    vi.advanceTimersByTime(1);
+    expect(await stale.reserve({ ...request((await stale.observe()).id, 2), expectedOwner: owner }))
+      .toMatchObject({ reason: 'changed', resource: 'owner' });
+  });
+
+  it('rejects changed roots, stale grants and a different successor racing the original ACK', async () => {
+    const { service, open, params, wrote, db } = fixture();
+    const { owner, successor, grant, saved } = grants();
+    params.owner = owner;
+    await commit(service);
+    const next = open(), key = saved().key;
+    wrote.mockClear();
+    for (const candidate of ['standalone', owner, grant(15), grant(16), grant(17, 'b'.repeat(64)),
+      grant(17, 'a'.repeat(64), owner.split('/')[0]!)]) {
+      params.owner = candidate;
+      expect(next.status({ ...scope, commitKey: key, commitSuccessor: candidate }).commitReceipt).toBeUndefined();
+      expect(() => next.acknowledgeCommit({ ...saved(), successor: candidate })).toThrow();
+    }
+    params.owner = successor;
+    const pending = next.status({ ...scope, commitKey: key, commitSuccessor: successor }).commitReceipt!;
+    expect(pending).toStrictEqual({ ...saved(), successor });
+    params.owner = grant(18);
+    expect(() => next.acknowledgeCommit(pending)).toThrow();
+    expect(wrote).not.toHaveBeenCalled();
+    params.owner = owner;
+    service.acknowledgeCommit(saved());
+    params.owner = successor;
+    expect(() => next.acknowledgeCommit(pending)).toThrow();
+    expect(db.kvGetSync('storage.batch.v1')).not.toHaveProperty('minimumEpoch');
+    next.assertDrained();
+  });
+
+  it('never converts an unsettled ticket into a retained commit for a successor', async () => {
+    const { service, params, open } = fixture();
+    const { owner, successor, saved } = grants();
+    params.owner = owner;
+    const ticket = await reserve(service);
+    expect((await service.submit(ticket)).state).toBe('admitted');
+    params.owner = successor;
+    const next = open();
+    expect(next.status({ ...scope, commitKey: saved().key, commitSuccessor: successor }).commitReceipt).toBeUndefined();
+    expect(() => next.acknowledgeCommit({ ...saved(), successor })).toThrow();
+    expect(next.status(scope)).toMatchObject({ outstanding: ticket, revision: 0, submitted: true });
+    expect(() => next.assertDrained()).toThrow();
+  });
+
+  it('finds A after B replaces lastCommitted and both owner replies are lost, across SQLite reopen', async () => {
+    const { collect, params } = fixture();
+    const dir = mkdtempSync(join(tmpdir(), 'storage-commit-'));
+    let db = new DaemonStateStore(createNullLogger(), join(dir, 'node.db'));
+    const open = () => new StorageAdmission(db, collect, () => params.owner);
+    const reopen = async () => {
+      await db.dispose();
+      db = new DaemonStateStore(createNullLogger(), join(dir, 'node.db'));
+      return open();
+    };
+    try {
+      await commit(open());
+      const peer = await reopen();
+      const ticket = await reserve(peer, 1);
+      expect(lookup(peer)).toEqual(receipt());
+      expect(lookup(peer, 1)).toBeUndefined();
+      expect((await peer.submit(ticket)).state).toBe('admitted');
+      expect(peer.status(scope).outstandingRetainCommit).toBe(true);
+      peer.settle(ticket, 'committed', (await peer.observe()).id);
+      const restored = await reopen();
+      vi.advanceTimersByTime(60_000);
+      expect(restored.status(scope)).toEqual({ submitted: false, revision: 2, lastCommitted: 'page-2' });
+      expect(reservedHostBytes(db, Date.now())).toBe(0);
+      expect(() => restored.assertDrained()).toThrow();
+      expect(lookup(restored)).toEqual(receipt());
+      expect(lookup(restored, 1)).toEqual(receipt(1));
+      const privateState = db.kvGetSync<{ commits: unknown }>('storage.batch.v1')!;
+      const visible = JSON.stringify([privateState.commits, restored.activity(), restored.status(scope)]);
+      for (const value of [version, withdrawalDigest, ticket.token, 'page-1']) expect(visible).not.toContain(value);
+      const rpc = new InfrastructureRpcService(() => null);
+      rpc.setStorageAdmission(restored);
+      const gate = vi.fn().mockImplementationOnce(() => { throw Error('fenced'); });
+      rpc.setStackOperationGate(gate);
+      await expect(rpc.acknowledgeStorageCommit(receipt())).rejects.toThrow('fenced');
+      expect(lookup(restored)).toEqual(receipt());
+      await rpc.acknowledgeStorageCommit(receipt());
+      const next = await reopen();
+      next.acknowledgeCommit(receipt()); // Lost ACK reply.
+      expect(lookup(next)).toBeUndefined();
+      expect(lookup(next, 1)).toEqual(receipt(1));
+      expect(() => next.assertDrained()).toThrow();
+      next.acknowledgeCommit(receipt(1));
+      expect(() => next.acknowledgeCommit(receipt())).toThrow();
+      expect(lookup(next, 1)).toBeUndefined();
+      next.assertDrained();
+    } finally {
+      vi.useRealTimers();
+      await db.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('requires the exact current owner, scope, evidence-bound version, revision and receipt shape', async () => {
+    const { service, params, wrote } = fixture();
+    await commit(service);
+    wrote.mockClear();
+    const value = receipt();
+    for (const patch of [{ id: 'other' }, { owner: 'other' }, { project: 'other' }, { stack: 'other' },
+      { job: 'other' }, { version: 'd'.repeat(64) }, { revision: 1 }]) {
+      const key = { ...value.key, ...patch };
+      expect(service.status({ ...scope, commitKey: key }).commitReceipt).toBeUndefined();
+      expect(() => service.acknowledgeCommit({ ...value, key, settledRevision: key.revision + 1 })).toThrow();
+    }
+    expect(service.status({ ...scope, stack: 'other', commitKey: value.key }).commitReceipt).toBeUndefined();
+    for (const patch of [{ settledRevision: 2 }, { evidence: 'unused' }, { key: { ...value.key, proof: version } }])
+      expect(() => service.acknowledgeCommit({ ...value, ...patch })).toThrow();
+    params.owner = 'next';
+    expect(lookup(service)).toBeUndefined();
+    expect(() => service.acknowledgeCommit(value)).toThrow();
+    params.owner = 'one';
+    expect(lookup(service)).toEqual(value);
+    expect(wrote).not.toHaveBeenCalled();
+  });
+
+  it('requires explicit prerequisites, refuses replay downgrade and rejects damaged retained state', async () => {
+    const { service, open, db, corrupt } = fixture();
+    const input = request((await service.observe()).id);
+    for (const field of ['jobVersion', 'withdrawalDigest', 'observedSettlement', 'retainCommit']) {
+      await expect(service.reserve({ ...input, [field]: false })).rejects.toThrow();
+    }
+    const ticket = await reserve(service);
+    const legacy: StorageBatch = { ...input };
+    delete legacy.retainCommit;
+    expect(await service.reserve(legacy)).toMatchObject({ reason: 'busy' });
+    expect(service.status(scope).outstandingRetainCommit).toBe(true);
+    const state = db.kvGetSync<{ jobs: Record<string, { hold: { request: StorageBatch } }> }>('storage.batch.v1')!;
+    const damaged = structuredClone(state);
+    delete Object.values(damaged.jobs)[0]!.hold.request.retainCommit;
+    corrupt(damaged);
+    await expect(open().submit(ticket)).rejects.toThrow();
+    corrupt(state);
+    expect((await service.submit(ticket)).state).toBe('admitted');
+    service.settle(ticket, 'committed', (await service.observe()).id);
+    const ledger = db.kvGetSync<{ commits: { pending: string[] } }>('storage.batch.v1')!;
+    ledger.commits.pending.length = 0;
+    corrupt(ledger);
+    expect(() => open().assertDrained()).toThrow();
+    expect(() => open().status(scope)).toThrow();
+  });
+
+  it('releases unused slots without creating receipts for cancellation, rollback or legacy writes', async () => {
+    const { service } = fixture();
+    service.settle(await reserve(service), 'cancel-unsubmitted');
+    const ticket = await reserve(service, 1);
+    expect((await service.submit(ticket)).state).toBe('admitted');
+    service.settle(ticket, 'rolled-back', (await service.observe()).id);
+    vi.advanceTimersByTime(1);
+    const legacy: StorageBatch = request((await service.observe()).id, 2);
+    delete legacy.retainCommit;
+    const decision = await service.reserve(legacy);
+    if (decision.state !== 'reserved') throw Error('Missing ordinary reservation');
+    expect(service.status(scope).outstandingRetainCommit).toBeUndefined();
+    expect((await service.submit(decision.reservation)).state).toBe('admitted');
+    service.settle(decision.reservation, 'committed', (await service.observe()).id);
+    for (const revision of [0, 1, 2]) expect(lookup(service, revision)).toBeUndefined();
+    service.assertDrained();
+  });
+
+  it('charges the 256th slot before dispatch and never evicts an unacknowledged receipt', async () => {
+    const { service, open } = fixture();
+    for (let i = 0; i < 255; i++) await commit(service, i);
+    const last = await reserve(service, 255);
+    const peer = open();
+    const competing = async () => peer.reserve({ ...request((await peer.observe()).id), job: 'other' });
+    expect(await competing()).toMatchObject({ reason: 'busy', resource: 'commit limit' });
+    expect((await service.submit(last)).state).toBe('admitted');
+    service.settle(last, 'committed', (await service.observe()).id);
+    vi.advanceTimersByTime(1);
+    expect(await competing()).toMatchObject({ reason: 'busy', resource: 'commit limit' });
+    expect(lookup(peer)).toEqual(receipt());
+    expect(lookup(peer, 255)).toEqual(receipt(255));
+    const normal = await peer.reserve({ ...page((await peer.observe()).id), job: 'normal' });
+    if (normal.state !== 'reserved') throw Error('Ordinary work was blocked');
+    peer.settle(normal.reservation, 'cancel-unsubmitted');
+    vi.advanceTimersByTime(1);
+    peer.acknowledgeCommit(receipt(1));
+    expect((await competing()).state).toBe('reserved');
+    expect(lookup(service)).toEqual(receipt());
+  });
+});
+
 describe('shared storage admission', () => {
   it('settles only the original submitted version on identical roots and topology under a newer execution grant', async () => {
     const { db, open, service, params } = fixture();

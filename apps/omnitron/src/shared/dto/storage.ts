@@ -37,6 +37,8 @@ export interface StorageBatch {
   jobVersion?: string;
   /** Only the journal that permanently withdraws the ready key can reveal the matching proof. */
   withdrawalDigest?: string;
+  /** Reserve a receipt slot until the scheduler acknowledges its own durable commit. */
+  retainCommit?: true;
   project: string;
   stack: string;
   job: string;
@@ -51,6 +53,10 @@ export interface StorageBatch {
 
 export interface StorageScope { project: string; stack: string; job: string }
 export interface StorageStatusRequest extends StorageScope {
+  /** Exact historical key. An ordinary status read never enumerates receipts. */
+  commitKey?: StorageJobKey;
+  /** Explicitly pin a newer grant when reading an already settled receipt. */
+  commitSuccessor?: string;
   /** Ask the owner to distinguish an unguarded ID from an incomplete release receipt. */
   declineId?: string;
   /** Read the debts against exactly this existing observation. Does not refresh it. */
@@ -72,6 +78,14 @@ export interface StorageJobKey extends StorageScope {
   revision: number;
   version: string;
   owner: string;
+}
+/** Owner settlement for an evidence-bound submission under the original owner. */
+export interface StorageCommitReceipt {
+  key: StorageJobKey;
+  outcome: 'committed';
+  settledRevision: number;
+  /** The current grant when acknowledging a historical settlement after owner loss. */
+  successor?: string;
 }
 /** A trusted scheduler attests an irreversible application commit and a
  * durable fence against further effects by the previous generation. */
@@ -180,6 +194,8 @@ export interface StorageStatus {
   submitted: boolean;
   /** Commitment only. Reading an outstanding ticket cannot produce the missing business version. */
   outstandingVersionDigest?: string;
+  outstandingRetainCommit?: true;
+  commitReceipt?: StorageCommitReceipt;
   outstandingTopology?: string;
   withdrawalDigest?: string;
   recovered?: StorageRecovery;
@@ -187,6 +203,8 @@ export interface StorageStatus {
 }
 
 export interface StorageSnapshot {
+  /** The owner can reserve space for an addressable settlement receipt. */
+  commitReceipts?: true;
   /** The owner supports closing an unused revision without issuing a reservation. */
   readyDecline?: true;
   id: string;

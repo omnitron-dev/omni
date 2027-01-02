@@ -355,6 +355,255 @@ function readyFixture({ onTestFinished }: TestContext, evidence?: { proofSha256:
 }
 
 const evidence = { proofSha256: 'e'.repeat(64), review: 'f'.repeat(64) };
+const retained = { ...policy, retainCommit: true as const };
+
+localJournal('reads an unacknowledged settlement after a lost reply, another commit and a new submission', async ({ onTestFinished }) => {
+  const x = fixture();
+  const dir = mkdtempSync(join(tmpdir(), 'retained-storage-'));
+  const file = join(dir, 'job.sqlite'), integrityKey = randomBytes(32);
+  const effects = new Map<string, StorageJobReceipt>();
+  const execute = vi.fn(async (item: StorageJobKey) => {
+    effects.set(item.id, { ...item, outcome: 'committed' });
+  });
+  const open = (create = false, binding: StorageJobPolicy = retained) => openStorageJournal({
+    file, integrityKey, policy: binding, create, maxEntries: 3, execute, readReceipt: async item => effects.get(item.id),
+  });
+  const writer = open(true);
+  onTestFinished(() => { writer.close(); rmSync(dir, { recursive: true, force: true }); });
+  const jobs = bindStorageJob(x.rpc, retained, writer.journal);
+  const approval = { id, revision: 0, volumes: x.entry.volumes, scratchBytes: 1024, evidence,
+    subjectHash: 'a'.repeat(64), sourceHash: 'b'.repeat(64), cursorHash: 'c'.repeat(64), intentHash: 'd'.repeat(64) };
+  const saved = writer.approve(approval);
+  const receipt = { key: saved, outcome: 'committed' as const, settledRevision: 1 };
+  const expected = { ...receipt, ...evidence };
+  expect(await writer.readCommitted({ key: saved, approval, authority: x.rpc })).toBeUndefined();
+  expect(writer.journal.hasCommitEvidence!(saved)).toBe(true);
+  expect(writer.journal.hasCommitEvidence!({ ...saved, version: '0'.repeat(64) })).toBe(false);
+  expect(() => bindStorageJob(x.rpc, policy, writer.journal)).toThrow();
+  x.settle.mockImplementationOnce(async request => {
+    await InfrastructureRpcService.prototype.settleStorage.call(x.rpc, request);
+    throw Error('Lost settlement response');
+  });
+  expect(await jobs.run(id)).toEqual(pending);
+  expect(await writer.readCommitted({ key: saved, approval, authority: x.rpc })).toStrictEqual(expected);
+  vi.advanceTimersByTime(1);
+  const next = writer.approve({ ...approval, id: 'page-2', revision: 1 });
+  // Interleave the first receipt read after B's final observation, before
+  // delivery to the controller. Refreshing inventory here would strand B.
+  const duringSettlement = vi.fn(async () => writer.readCommitted({ key: saved, approval, authority: x.rpc }));
+  x.settle.mockImplementationOnce(async request => {
+    const count = x.model.observations.length;
+    const result = await duringSettlement();
+    expect(result).toStrictEqual(expected);
+    expect(x.model.observations).toHaveLength(count);
+    await InfrastructureRpcService.prototype.settleStorage.call(x.rpc, request);
+  });
+  expect(await jobs.run(next.id)).toEqual({ state: 'committed', batch: next.id });
+  expect(duringSettlement).toHaveBeenCalledOnce();
+  vi.advanceTimersByTime(1);
+  const third = writer.approve({ ...approval, id: 'page-3', revision: 2 });
+  x.submit.mockImplementationOnce(async ticket => {
+    await InfrastructureRpcService.prototype.submitStorage.call(x.rpc, ticket);
+    throw Error('Lost submit response');
+  });
+  expect(await jobs.run(third.id)).toEqual({ ...pending, batch: third.id });
+  const before = x.status();
+  expect(before).toMatchObject({ revision: 2, lastCommitted: next.id, submitted: true,
+    outstanding: { batch: third.id }, outstandingRetainCommit: true });
+  expect(before.commitReceipt).toBeUndefined();
+  writer.close();
+  expect(() => open(false, policy)).toThrow();
+  vi.advanceTimersByTime(60_000);
+  const rpc = new InfrastructureRpcService(() => null);
+  rpc.setStorageAdmission(x.openAdmission());
+  const authority = { storageStatus: vi.fn(rpc.storageStatus.bind(rpc)) };
+  const reopened = open();
+  try {
+    const read = () => reopened.readCommitted({ key: saved, approval, authority });
+    const first = await read();
+    expect(first).toStrictEqual(expected);
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(Object.isFrozen(first!.key)).toBe(true);
+    expect(await read()).toStrictEqual(expected);
+    expect(authority.storageStatus).toHaveBeenCalledTimes(4);
+    expect(authority.storageStatus).toHaveBeenCalledWith({ ...scope, commitKey: saved });
+    expect(x.status()).toStrictEqual(before);
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(x.reserve).toHaveBeenCalledTimes(3);
+    expect(x.submit).toHaveBeenCalledTimes(3);
+    expect(x.settle).toHaveBeenCalledTimes(2);
+    await rpc.acknowledgeStorageCommit(receipt);
+    expect(await read()).toBeUndefined();
+    expect(x.status()).toStrictEqual(before);
+  } finally {
+    reopened.close();
+  }
+});
+
+localJournal('pins both receipt reads to one explicit successor through a later recovery and reservation', async context => {
+  const roots = 'a'.repeat(64), executor = randomUUID();
+  const grant = (epoch: number, policyHash = roots) => [randomUUID(), executor, epoch, policyHash].join('/');
+  const previous = grant(7), successor = grant(8);
+  const x = readyFixture(context, evidence, { ...retained, expectedOwner: previous });
+  expect(await x.jobs.run(id)).toEqual({ state: 'committed', batch: id });
+  vi.advanceTimersByTime(1);
+  const batch = 'page-2', version = '1'.repeat(64);
+  const held = await x.rpc.reserveStorage({ ...scope, batch, revision: 1, snapshot: (await x.rpc.observeStorage()).id,
+    expectedOwner: previous, observedSettlement: true, jobVersion: version, volumes: [], scratchBytes: 1024 });
+  if (held.state !== 'reserved') throw Error('Missing second reservation');
+  const ticket = held.reservation;
+  expect((await x.rpc.submitStorage(ticket)).state).toBe('admitted');
+  vi.advanceTimersByTime(60_000);
+  x.model.owner = successor;
+  const rpc = new InfrastructureRpcService(() => null);
+  rpc.setStorageAdmission(x.openAdmission());
+  const authority = { storageStatus: vi.fn(rpc.storageStatus.bind(rpc)) };
+  const options = { ...x.options, authority, successor };
+  const receipt = { key: x.saved, outcome: 'committed' as const, settledRevision: 1, successor };
+  const expected = { ...receipt, ...evidence };
+  const query = { ...scope, commitKey: x.saved, commitSuccessor: successor };
+  const read = () => x.operator.readCommitted(options);
+  for (const invalid of [previous, grant(7), grant(8, 'b'.repeat(64)), 'other']) {
+    expect(await x.operator.readCommitted({ ...options, successor: invalid })).toBeUndefined();
+  }
+  expect(authority.storageStatus).not.toHaveBeenCalled();
+  expect(await read()).toStrictEqual(expected);
+  expect(authority.storageStatus).toHaveBeenNthCalledWith(1, query);
+  expect(authority.storageStatus).toHaveBeenNthCalledWith(2, query);
+  expect(await x.operator.readCommitted({ ...x.options, authority })).toBeUndefined();
+  authority.storageStatus.mockImplementationOnce(async request => {
+    const result = await rpc.storageStatus(request);
+    x.model.owner = grant(9);
+    return result;
+  });
+  expect(await read()).toBeUndefined();
+  x.model.owner = successor;
+  const current = await rpc.storageStatus(query);
+  for (const changed of [
+    { key: x.saved, outcome: 'committed' as const, settledRevision: 1 },
+    { ...receipt, successor: grant(9) },
+  ]) {
+    authority.storageStatus.mockResolvedValueOnce(current).mockResolvedValueOnce({ ...current, commitReceipt: changed });
+    expect(await read()).toBeUndefined();
+  }
+  const recovery = { ...scope, owner: previous, id: batch, revision: 1, version,
+    outcome: 'committed' as const, successor, fenceDigest: '7'.repeat(64) };
+  await rpc.settleStorage({ ticket, outcome: 'committed', recovery, snapshot: (await rpc.observeStorage()).id });
+  expect(x.status().recovered).toStrictEqual(recovery);
+  expect(await read()).toStrictEqual(expected);
+  const recovered = await rpc.storageStatus(query);
+  authority.storageStatus.mockResolvedValueOnce(recovered).mockResolvedValueOnce({
+    ...recovered, recovered: { ...recovery, id: 'other' }, lastCommitted: 'other',
+  });
+  expect(await read()).toBeUndefined();
+  vi.advanceTimersByTime(1);
+  const third = await rpc.reserveStorage({ ...scope, batch: 'page-3', revision: 2,
+    snapshot: (await rpc.observeStorage()).id, expectedOwner: successor, volumes: [], scratchBytes: 1024 });
+  expect(third.state).toBe('reserved');
+  const before = x.status();
+  expect(before.outstanding?.owner).toBe(successor);
+  expect(await read()).toStrictEqual(expected);
+  await rpc.acknowledgeStorageCommit(receipt);
+  expect(await read()).toBeUndefined();
+  expect(x.status()).toStrictEqual(before);
+  expect(x.execute).toHaveBeenCalledOnce();
+});
+
+localJournal('checks the exact retention mode of an unresolved obligation', async context => {
+  const x = readyFixture(context, evidence, retained);
+  x.execute.mockRejectedValueOnce(Error('Unconfirmed dispatch'));
+  expect(await x.jobs.run(id)).toEqual(pending);
+  const read = () => x.operator.readObligation(id, x.rpc);
+  expect(await read()).toMatchObject({ key: x.saved, policy: retained, submitted: true });
+  const legacy = x.status();
+  delete legacy.outstandingRetainCommit;
+  vi.spyOn(x.rpc, 'storageStatus').mockResolvedValueOnce(legacy);
+  expect(await read()).toBeUndefined();
+  const sample = await x.rpc.observeStorage();
+  delete sample.commitReceipts;
+  vi.spyOn(x.rpc, 'observeStorage').mockResolvedValueOnce(sample);
+  expect(await read()).toBeUndefined();
+  expect(x.settle).not.toHaveBeenCalled();
+});
+
+localJournal('requires retained evidence before reservation and a matching journal policy in either direction', async context => {
+  const ordinary = readyFixture(context, evidence);
+  expect(ordinary.writer.journal.hasCommitEvidence!(ordinary.saved)).toBe(false);
+  expect(() => bindStorageJob(ordinary.rpc, retained, ordinary.writer.journal)).toThrow();
+  const x = readyFixture(context, undefined, retained);
+  expect(x.writer.journal.hasCommitEvidence!(x.saved)).toBe(false);
+  expect(await x.jobs.run(id)).toEqual(pending);
+  expect(await x.operator.readCommitted(x.options)).toBeUndefined();
+  expect(x.reserve).not.toHaveBeenCalled();
+  expect(x.execute).not.toHaveBeenCalled();
+});
+
+localJournal('does not promote a business commit without a local settlement claim', async context => {
+  const x = readyFixture(context, evidence, retained);
+  x.execute.mockImplementationOnce(async item => {
+    x.records.proof = { ...item, outcome: 'committed' };
+    throw Error('Lost business response');
+  });
+  expect(await x.jobs.run(id)).toEqual(pending);
+  expect(await x.writer.journal.receipt(x.saved)).toStrictEqual(x.records.proof);
+  const status = vi.spyOn(x.rpc, 'storageStatus');
+  expect(await x.operator.readCommitted(x.options)).toBeUndefined();
+  expect(status).not.toHaveBeenCalled();
+  expect(x.settle).not.toHaveBeenCalled();
+});
+
+localJournal('rejects a changed approval, independent effect, owner, recovery or disappearing commit receipt', async context => {
+  const x = readyFixture(context, evidence, retained);
+  expect(await x.jobs.run(id)).toEqual({ state: 'committed', batch: id });
+  const read = () => x.operator.readCommitted(x.options);
+  const expected = { key: x.saved, outcome: 'committed' as const, settledRevision: 1 };
+  const current = await x.rpc.storageStatus({ ...scope, commitKey: x.saved });
+  expect(current.commitReceipt).toStrictEqual(expected);
+  const status = vi.spyOn(x.rpc, 'storageStatus');
+  for (const mismatch of [
+    { key: { ...x.saved, version: '0'.repeat(64) } },
+    { approval: { ...x.options.approval, cursorHash: '0'.repeat(64) } },
+    { approval: { ...x.options.approval, evidence: { ...evidence, review: '0'.repeat(64) } } },
+  ]) expect(await x.operator.readCommitted({ ...x.options, ...mismatch })).toBeUndefined();
+  const proof = x.records.proof!;
+  delete x.records.proof;
+  expect(await read()).toBeUndefined();
+  x.records.proof = { ...proof, outcome: 'rolled-back' };
+  expect(await read()).toBeUndefined();
+  x.records.proof = proof;
+  expect(status).not.toHaveBeenCalled();
+  for (const changed of [
+    { revision: 0 },
+    { lastCommitted: 'other' },
+    { commitReceipt: { ...expected, settledRevision: 2 } },
+    { commitReceipt: { ...expected, key: { ...x.saved, version: '0'.repeat(64) } } },
+    { recovered: { ...x.saved, outcome: 'committed' as const, successor: 'other', fenceDigest: '0'.repeat(64) } },
+  ]) {
+    status.mockResolvedValueOnce({ ...current, ...changed });
+    expect(await read()).toBeUndefined();
+  }
+  status.mockResolvedValueOnce(current).mockResolvedValueOnce(x.status());
+  expect(await read()).toBeUndefined();
+  status.mockRejectedValueOnce(Error('Unavailable owner'));
+  expect(await read()).toBeUndefined();
+  status.mockImplementationOnce(async request => {
+    const response = await InfrastructureRpcService.prototype.storageStatus.call(x.rpc, request);
+    x.model.owner = 'other';
+    return response;
+  });
+  expect(await read()).toBeUndefined();
+  x.model.owner = owner;
+  status.mockImplementationOnce(async request => {
+    x.records.proof = { ...proof, version: '0'.repeat(64) };
+    return InfrastructureRpcService.prototype.storageStatus.call(x.rpc, request);
+  });
+  expect(await read()).toBeUndefined();
+  x.records.proof = proof;
+  expect(await read()).toStrictEqual({ ...expected, ...evidence });
+  expect(x.execute).toHaveBeenCalledOnce();
+  expect(x.settle).toHaveBeenCalledOnce();
+});
+
 localJournal('a winning approval can still submit and commit before the next guard rotates', async context => {
   const x = readyFixture(context, evidence);
   const original = x.writer.unapprovedKey(x.options.approval);

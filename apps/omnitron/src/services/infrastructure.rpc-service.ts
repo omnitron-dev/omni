@@ -72,7 +72,7 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
 
   @Public({ auth: { roles: CONTROL_PLANE_READ_ROLES } })
   async observeStorage(): Promise<StorageSnapshot> {
-    return { ...await this.storageOwner().observe(), readyDecline: true };
+    return { ...await this.storageOwner().observe(), readyDecline: true, commitReceipts: true };
   }
 
   @Public({ auth: { roles: CONTROL_PLANE_READ_ROLES } })
@@ -95,6 +95,11 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
   async readStorageRecovery(permit: import('../shared/dto/storage.js').StorageRecoveryPermit) {
     return this.storageOwner().readRecovery(permit);
+  }
+
+  @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
+  async acknowledgeStorageCommit(receipt: import('../shared/dto/storage.js').StorageCommitReceipt) {
+    this.storageOwner(receipt.key).acknowledgeCommit(receipt);
   }
 
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })

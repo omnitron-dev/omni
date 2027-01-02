@@ -490,6 +490,53 @@ can still dispatch after a read returns `false`. Neither value establishes
 whether the application committed. Reconcile using the independent
 application receipt and never infer permission to resubmit from this read.
 
+### Confirming a settlement after a later batch
+
+Use `retainCommit: true` on the same policy passed to `openStorageJournal`
+and `bindStorageJob` when local confirmation may lag the owner's settlement.
+Choose this when creating the journal. It changes the policy seal and job
+version. Existing journals keep their original semantics. The owner must
+advertise `commitReceipts`, and the original approval must contain both
+`proofSha256` and `review`. Save the approval and returned key before dispatch.
+
+The trusted scheduler can read an ordinary committed settlement after losing
+the response, even while a later batch is outstanding. Both status reads
+check the exact key and current owner. They leave the latest capacity sample
+untouched. The journal also checks the dispatched claim, settlement claim,
+approval evidence and independent application receipt. Never infer the
+outcome from the last business ID or the absence of a reservation.
+
+```ts
+const proof = await store.readCommitted({ key, approval, authority });
+if (!proof) return 'pending';
+const { proofSha256, review, ...receipt } = proof;
+await confirmInApplicationTransaction({ receipt, proofSha256, review });
+await authority.acknowledgeStorageCommit(receipt);
+```
+
+Implement the application transaction to verify the exact original effect,
+save this confirmation and clear only the matching pending entry together.
+Keep the ACK payload durably until the owner confirms it. Repeat only the
+last exact ACK for a scope after a lost ACK response. Serialize ACKs for
+that scope. Never repeat the application effect or settlement. Neither
+the authority nor the journal belongs in the application's RPC surface.
+
+After an owner crash, reopen the journal under its original policy. Supply
+an explicit `successor` from a verified current grant to `readCommitted`
+only for a settlement that already completed. Both reads and the ACK check
+the new instance, strictly greater epoch and unchanged roots. The receipt
+keeps the original key and carries the successor through to the ACK. An
+unresolved submitted ticket still requires the separate recovery protocol
+and receiver fence described below. Missing, inconsistent or already
+acknowledged evidence yields no new confirmation.
+
+The controller reserves one of 256 slots before dispatch, shared across
+all retained reservations and unacknowledged settlements. When full it
+pauses new retained work without eviction. A rollback or cancellation
+frees the reservation. An ordinary commit replaces it atomically with a
+digest of the settlement. Confirm the local transaction and ACK before
+a planned owner handoff. This index is separate from journal capacity.
+
 ### Capacity
 
 `store.capacity()` reports `limit`, `used`, `remaining`, `maxDatabaseBytes`,

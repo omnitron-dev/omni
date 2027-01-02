@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type {
-  StorageActivity, StorageBatch, StorageDecision, StoragePressure, StorageRecovery, StorageReservation, StorageScope,
+  StorageActivity, StorageBatch, StorageCommitReceipt, StorageDecision, StorageJobKey, StoragePressure, StorageRecovery, StorageReservation, StorageScope,
   StorageDeclineCompletion, StorageDeclineGuard, StorageDeclineGuardRequest, StorageDeclineRelease,
   StorageRecoveryGuardRequest, StorageRecoveryPermit, StorageRecoveryReceipt,
   StorageSettlement, StorageSnapshot, StorageStatus, StorageStatusRequest, StorageTicket,
@@ -14,6 +14,7 @@ import { observationLifetime } from './storage-observation.js';
 interface Hold {
   request: StorageBatch;
   lease: StorageReservation;
+  commitSlot?: string;
   debts: Record<string, number>;
   topology: string;
   observation?: string;
@@ -48,6 +49,8 @@ interface Ledger {
   minimumEpoch?: number;
   lastGuards?: Record<string, StoredRelease>;
   lastRecoveries?: Record<string, ReleasedRecovery>;
+  commits?: { pending: string[]; acknowledged: Record<string, string> };
+  commitBinding?: string;
 }
 type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvUpdateSync'>;
 const key = 'storage.batch.v1';
@@ -57,6 +60,53 @@ const bytes = (n: number) => Number.isSafeInteger(n) && n > 0;
 function jobKey({ project, stack, job }: StorageScope) {
   if (![project, stack, job].every(valid)) throw Error('Invalid storage scope');
   return JSON.stringify([project, stack, job]);
+}
+
+// Slots are charged when reserving, so a full index never strands a writer
+// after the business effect. Retain only commitments, never the supplied key.
+const commitLimit = 256;
+function hash(value: unknown) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+function commitDigest(k: StorageJobKey) {
+  const { project, stack, job, owner, id, revision, version } = k;
+  if (![project, stack, job, id].every(valid) || typeof owner !== 'string' || !owner || !digest(version) ||
+      !Number.isSafeInteger(revision) || revision < 0 || !Number.isSafeInteger(revision + 1) ||
+      !isDeepStrictEqual(k, { project, stack, job, owner, id, revision, version }))
+    throw Error('Invalid storage commit key');
+  return hash(['storage-commit/1', project, stack, job, owner, id, revision, version, 'committed', revision + 1]);
+}
+
+function retainedCommit(request: StorageBatch) {
+  const { project, stack, job, batch, expectedOwner, revision, jobVersion, withdrawalDigest } = request;
+  if (request.retainCommit !== true || request.observedSettlement !== true || !jobVersion ||
+      !withdrawalDigest || !digest(withdrawalDigest)) throw Error('Invalid storage commit reservation');
+  return commitDigest({ project, stack, job, id: batch, owner: expectedOwner, revision, version: jobVersion });
+}
+
+function commitSlots(ledger: Ledger) {
+  return (ledger.commits?.pending.length ?? 0) +
+    Object.values(ledger.jobs).filter(job => job.hold?.commitSlot).length;
+}
+
+function commitBinding(index: NonNullable<Ledger['commits']>) {
+  return hash(['storage-commits/1', index.pending, Object.entries(index.acknowledged).sort()]);
+}
+
+function validateCommits(ledger: Ledger) {
+  if (Object.hasOwn(ledger, 'commits') || Object.hasOwn(ledger, 'commitBinding')) {
+    const index = ledger.commits;
+    if (!index || !Array.isArray(index.pending) || index.pending.length > commitLimit) throw Error('Invalid storage commit index');
+    const pending = new Set(index.pending);
+    if (!index.pending.every(digest) || pending.size !== index.pending.length ||
+        !index.acknowledged || typeof index.acknowledged !== 'object' || Array.isArray(index.acknowledged) ||
+        Object.keys(index.acknowledged).length > 1024 ||
+        Object.entries(index.acknowledged).some(([scope, value]) => !digest(scope) || !digest(value) || pending.has(value)) ||
+        Object.keys(index).length !== 2 || ledger.commitBinding !== commitBinding(index))
+      throw Error('Invalid storage commit index');
+  }
+  if (commitSlots(ledger) > commitLimit) throw Error('Invalid storage commit capacity');
 }
 function pause(reason: StoragePressure['reason'], resource: string): StoragePressure {
   return { state: 'paused_capacity', reason, resource };
@@ -144,6 +194,10 @@ function readLedger(current: Ledger | null): Ledger {
     throw Error('Invalid storage recovery release');
   for (const [id, record] of Object.entries(current.jobs)) {
     const { hold, revision } = record;
+    if (hold && (Object.hasOwn(hold, 'commitSlot') || Object.hasOwn(hold.request ?? {}, 'retainCommit')) &&
+        (hold.lease.owner !== hold.request.expectedOwner ||
+          hold.commitSlot !== hash([retainedCommit(hold.request), hold.request.withdrawalDigest, hold.lease.token])))
+      throw Error('Invalid storage commit slot');
     // Older readers must reject an in-progress guard, even for an existing
     // job. Its previous settlement becomes visible again only after release.
     if (record.guard?.kind === 'recovery') {
@@ -178,6 +232,7 @@ function readLedger(current: Ledger | null): Ledger {
         !hold.topology || !Object.keys(hold.debts).length || !Object.values(hold.debts).every(bytes))))
       throw Error('Invalid storage ledger entry');
   }
+  validateCommits(current);
   return current;
 }
 
@@ -275,7 +330,7 @@ export class StorageAdmission {
     } catch {
       throw Error('Cannot verify storage reservations before owner handoff');
     }
-    if (Object.values(ledger.jobs).some(job => job.guard || Object.hasOwn(job, 'hold')))
+    if (ledger.commits?.pending.length || Object.values(ledger.jobs).some(job => job.guard || Object.hasOwn(job, 'hold')))
       throw Error('Storage reservations must be settled before owner handoff');
   }
 
@@ -332,6 +387,18 @@ export class StorageAdmission {
     return { snapshot, checkedAt, digest: headroomDigest(scope, sample, checkedAt, debts), heldBytes: debts };
   }
 
+  // The settlement stays bound to the original owner. A successor may
+  // confirm that historical fact, never take over an outstanding ticket here.
+  private commitEpoch(ledger: Ledger, intent: StorageJobKey, successor?: string) {
+    const record = ledger.jobs[jobKey(intent)];
+    if (!record || record.revision <= intent.revision || !record.lastCommitted ||
+        (record.revision === intent.revision + 1 && record.lastCommitted !== intent.id)) return undefined;
+    const epoch = successor === undefined ? storageGrant(intent.owner)?.epoch ?? 0 : storageSuccessor(intent.owner, successor);
+    if (epoch === undefined || epoch < (ledger.minimumEpoch ?? 0) || this.owner(intent) !== (successor ?? intent.owner))
+      return undefined;
+    return epoch;
+  }
+
   status(scope: StorageStatusRequest): StorageStatus {
     const ledger = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }));
     const id = jobKey(scope);
@@ -341,7 +408,13 @@ export class StorageAdmission {
     const query = scope.declineId === undefined || ledger.jobs[id]?.guard?.kind === 'recovery'
       ? undefined : declineCheck(ledger, id, scope.declineId);
     const job = ledger.jobs[id], last = query ? query.release : ledger.lastGuards?.[id];
+    const { commitKey: intent, commitSuccessor: successor } = scope;
+    const committed = intent && jobKey(intent) === id && ledger.commits?.pending.includes(commitDigest(intent)) &&
+      this.commitEpoch(ledger, intent, successor) !== undefined;
     return {
+      ...(committed && intent && { commitReceipt: { key: { ...intent }, outcome: 'committed' as const,
+        settledRevision: intent.revision + 1, ...(successor !== undefined && { successor }) } }),
+      ...(job?.hold?.commitSlot && { outstandingRetainCommit: true as const }),
       ...(headroom && { headroom }),
       ...(job?.guard?.kind === 'recovery' ? { recoveryPermitDigest: job.guard.digest, recoveryAcquiredMs: job.guard.acquired } :
         job?.guard && { declineGuard: guardStatus(job.guard.pin) }),
@@ -358,6 +431,33 @@ export class StorageAdmission {
       ...(job?.hold?.request.withdrawalDigest && { withdrawalDigest: job.hold.request.withdrawalDigest }),
       ...(!job?.hold && job?.settled?.declined && { declined: job.settled.declined }),
     };
+  }
+
+  /** Only after durable application confirmation. Repeating the last ACK
+   * cannot remove a neighbour or authorize another settlement. */
+  acknowledgeCommit(receipt: StorageCommitReceipt): void {
+    const { key: intent, successor } = receipt;
+    const proof = commitDigest(intent);
+    const scope = hash(jobKey(intent));
+    const invalid = () => Error('Storage commit confirmation changed');
+    if (!isDeepStrictEqual(receipt, { key: intent, outcome: 'committed', settledRevision: intent.revision + 1,
+      ...(successor !== undefined && { successor }) })) throw invalid();
+    this.db.kvUpdateSync<Ledger>(key, current => {
+      const ledger = readLedger(current), index = ledger.commits;
+      const epoch = this.commitEpoch(ledger, intent, successor);
+      if (!index || epoch === undefined) throw invalid();
+      const acknowledgement = successor === undefined ? proof : hash(['storage-commit-ack/1', proof, successor]);
+      const position = index.pending.indexOf(proof);
+      if (position < 0) {
+        if (index.acknowledged[scope] !== acknowledgement) throw invalid();
+        return ledger;
+      }
+      index.pending.splice(position, 1);
+      index.acknowledged[scope] = acknowledgement;
+      if (successor !== undefined) ledger.minimumEpoch = epoch;
+      ledger.commitBinding = commitBinding(index);
+      return ledger;
+    });
   }
 
   /** Passive lookup after a lost response. Never substitutes a newer session. */
@@ -462,6 +562,7 @@ export class StorageAdmission {
 
   async reserve(input: StorageBatch): Promise<StorageDecision> {
     const id = jobKey(input);
+    if (input.retainCommit !== undefined) retainedCommit(input);
     if (!valid(input.batch) || !valid(input.snapshot) || !Number.isSafeInteger(input.revision) || input.revision < 0 ||
         (input.observedSettlement !== undefined && input.observedSettlement !== true) ||
         (input.jobVersion !== undefined && (!input.observedSettlement || !digest(input.jobVersion))) ||
@@ -470,6 +571,7 @@ export class StorageAdmission {
     const { project, stack, job, batch, snapshot, revision, scratchBytes, expectedOwner } = input;
     const request = { project, stack, job, batch, snapshot, revision, expectedOwner, ...(scratchBytes !== undefined && { scratchBytes }),
       ...(input.observedSettlement && { observedSettlement: true as const }),
+      ...(input.retainCommit && { retainCommit: true as const }),
       ...(input.jobVersion && { jobVersion: input.jobVersion }),
       ...(input.withdrawalDigest && { withdrawalDigest: input.withdrawalDigest }),
       volumes: input.volumes.map(volume => ({ role: volume.role, service: volume.service, bytes: volume.bytes })) };
@@ -524,6 +626,7 @@ export class StorageAdmission {
         if (Date.parse(hold.lease.expiresAt) <= now) return deny(pause('expired', 'ticket'));
       } else {
         if (hold) return deny(pause('busy', job));
+        if (request.retainCommit && commitSlots(ledger) >= commitLimit) return deny(pause('busy', 'commit limit'));
         if ((prior?.revision ?? 0) !== revision || prior?.lastCommitted === batch || prior?.settled?.declined?.id === batch)
           return deny(pause('changed', job));
         if (!prior && Object.keys(ledger.jobs).length >= 1024) return deny(pause('busy', 'job limit'));
@@ -541,6 +644,7 @@ export class StorageAdmission {
         ...(request.observedSettlement && { observedSettlement: true as const }),
         owner: next.owner, expiresAt: next.expiresAt };
       ledger.jobs[id] = { ...prior, revision, hold: { lease, request, debts, topology: signature,
+        ...(request.retainCommit && { commitSlot: hash([retainedCommit(request), request.withdrawalDigest, lease.token]) }),
         ...(request.observedSettlement && { observation: next.id }), measuredAt: next.measuredAt, submitted: !!expected } };
       decision = { state: expected ? 'admitted' : 'reserved', reservation: lease };
       return ledger;
@@ -719,6 +823,13 @@ export class StorageAdmission {
             !(storageBudget(sample, hold.request) instanceof Map)) throw Error('Storage settlement changed');
       }
       settled = job.hold.submitted;
+      if (hold.commitSlot && outcome === 'committed' && !recovery) {
+        const proof = retainedCommit(hold.request);
+        const index: NonNullable<Ledger['commits']> = ledger.commits ??= { pending: [], acknowledged: {} };
+        if (index.pending.includes(proof) || index.pending.length >= commitLimit) throw Error('Storage commit index changed');
+        index.pending.push(proof);
+        ledger.commitBinding = commitBinding(index);
+      }
       delete job.hold;
       job.revision++;
       job.settled = { token, batch, outcome, ...(recovery && { recovery, lease: hold.lease }) };

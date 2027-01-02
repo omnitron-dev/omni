@@ -3,7 +3,10 @@
 ## Offer a complete update in Console
 
 For the first replacement of a dedicated Linux x64 node, retain the original
-installation receipt. Run `update qualify` with its NATIVE.json, publish the
+installation receipt. Run `update qualify` with its NATIVE.json. Alternatively
+use `update fetch` with the original direct handoff run and supply that run's
+`--handoff-intent UUID` to `update console`. Xec independently verifies the
+restore step for the original receiver in that exact run. Publish the
 resulting runtime to the controller with `publish-initial-runtime --source`,
 and verify an independent system operator with `host-operator --direct-builds`
 for those same two archives. Keep both initial installation catalog entries.

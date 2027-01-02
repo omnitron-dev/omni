@@ -11,11 +11,13 @@ import { platformJournal } from '../../apps/omnitron/src/services/platform-updat
 import { readPrivateRecord as read, writePrivateRecord as write } from '../../apps/omnitron/src/daemon/execution-journal.ts';
 import { OMNITRON_HOME } from '../../apps/omnitron/src/config/defaults.ts';
 import { deploy } from './deploy.js';
+import { uuid } from './inventory.js';
 
 // Only read the old administrative receiver. The first write belongs to
 // deploy under the approved request and the controller's registration lease.
 export async function initialConsolePolicy(nodeId, input, services) {
-  const { baseline, runtime, version, operatorDirectory, operatorReview } = input;
+  const { baseline, runtime, version, operatorDirectory, operatorReview, handoffIntent } = input;
+  if (handoffIntent !== undefined && !uuid(handoffIntent)) throw Error('Expected the exact handoff intent UUID');
   const { account } = initialNodeAccount;
   const { instanceHome: instance } = initialNodeCommands();
   const { root, call, signal } = services;
@@ -43,6 +45,7 @@ export async function initialConsolePolicy(nodeId, input, services) {
   const plan = platformDeployment.parse({ schema: 1, kind: 'platform', requestId: randomUUID(),
     ...spec, ...pin, machineSha256, ownerUnitSha256, guardianUnitSha256, version, targetCommit: c.commit,
     baseline, runtime, operatorDirectory, initialReceiver: true, receiverArtifact: c.runtime,
+    ...(handoffIntent !== undefined && { handoffIntent }),
     managedRegistry: !!input.managedRegistry, stacks: [], projects: [] });
   const dir = path.join(root, '.release-artifacts', 'console-plans');
   await fs.mkdir(dir, { mode: 0o700, recursive: true });

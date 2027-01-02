@@ -490,6 +490,7 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .requiredOption('--release <version>', 'Published package version')
     .requiredOption('--operator-directory <directory>', 'Verified independent system operator')
     .requiredOption('--operator-review <digest>', 'SHA-256 of its operator.json')
+    .option('--handoff-intent <uuid>', 'Original qualification UUID of a separately dispatched direct handoff')
     .option('--managed-registry', 'Verify the managed package publication')
     .action((nodeId, values, cmd) => {
       if (cmd.optsWithGlobals().dryRun) throw new UserError('Use update deploy --dry-run with an existing policy');

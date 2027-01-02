@@ -295,6 +295,12 @@ test('initial Console enrollment reads the exact registered units and rejects dr
   } };
   const file = await initialConsolePolicy(pin.nodeId, spec, services);
   const saved = platformDeployment.parse(await read(file));
+  assert.equal(Object.hasOwn(saved, 'handoffIntent'), false);
+  const handoffIntent = randomUUID();
+  const exact = await initialConsolePolicy(pin.nodeId, { ...spec, handoffIntent }, services);
+  assert.equal(platformDeployment.parse(await read(exact)).handoffIntent, handoffIntent);
+  for (const invalid of ['', 'malformed'])
+    await assert.rejects(initialConsolePolicy(pin.nodeId, { ...spec, handoffIntent: invalid }, {}), /handoff intent UUID/);
   assert.equal(saved.initialReceiver, true);
   assert.equal(saved.receiverArtifact, c.runtime);
   assert.equal(saved.ownerUnitSha256, p.ownerUnitSha256);

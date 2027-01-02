@@ -132,6 +132,22 @@ function useDropGuard(name: string, value: UploadValue, disabled = false, multip
   }, [getValues, target]);
 }
 
+/** RHF owns the selection. A native FileList can only be cleared as a whole. */
+function useUploadDropzone(name: string, value: UploadValue, options: DropzoneOptions) {
+  const { control } = useFormContext();
+  const zone = useDropzone(options);
+  const { inputRef, clearFiles } = zone;
+  useIsomorphicLayoutEffect(() => {
+    const selected = inputRef.current?.files;
+    if (!selected?.length) return;
+    // A multi-file picker contains only the most recent batch. Earlier files
+    // and stored URLs may still belong to the form after that batch is removed.
+    const retained = new Set(Array.isArray(value) ? value : [value]);
+    if (Array.from(selected).some((file) => !retained.has(file))) clearFiles();
+  }, [control, name, value, inputRef, clearFiles]);
+  return zone;
+}
+
 /** Own one URL per visible File identity. String URLs belong to the caller. */
 function usePreviewUrls(value: UploadValue) {
   const owned = useRef(new Map<File, string>());
@@ -443,7 +459,7 @@ function FieldUploadInner({
     onRemoveAll?.();
   }, [multiple, name, onRemoveAll, setValue]);
 
-  const { getRootProps, getInputProps, isDragActive } = useDropzone({
+  const { getRootProps, getInputProps, isDragActive } = useUploadDropzone(name, value, {
     ...dropzoneOptions,
     multiple,
     disabled,
@@ -621,7 +637,7 @@ function FieldUploadBoxInner({
     [isCurrentDrop, name, setValue]
   );
 
-  const { getRootProps, getInputProps, isDragActive } = useDropzone({
+  const { getRootProps, getInputProps, isDragActive } = useUploadDropzone(name, value, {
     ...dropzoneOptions,
     multiple: false,
     disabled,
@@ -766,7 +782,7 @@ function FieldUploadAvatarInner({
     [isCurrentDrop, name, setValue]
   );
 
-  const { getRootProps, getInputProps, isDragActive } = useDropzone({
+  const { getRootProps, getInputProps, isDragActive } = useUploadDropzone(name, value, {
     ...dropzoneOptions,
     multiple: false,
     disabled,

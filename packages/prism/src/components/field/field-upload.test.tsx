@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { renderToString } from 'react-dom/server';
 import { FormProvider, useForm } from 'react-hook-form';
 import { act, fireEvent, render, renderHook } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { FieldUpload, FieldUploadAvatar, FieldUploadBox, type UploadValue } from './field-upload.js';
@@ -127,6 +128,52 @@ function deferredFiles() {
   });
   return { complete, pending };
 }
+
+it.each([
+  { name: 'Box', Field: FieldUploadBox },
+  { name: 'Avatar', Field: FieldUploadAvatar },
+  { name: 'Upload', Field: FieldUpload },
+])('clears a native selection after reset or replacement in $name', async ({ Field }) => {
+  const { live } = trackUrls();
+  const user = userEvent.setup();
+  const file = image('same.png');
+  const { result } = renderHook(() => useUpload(null));
+  const view = () => <FormProvider {...result.current}><Field name="picture" /></FormProvider>;
+  const { container, rerender } = render(view());
+  const input = container.querySelector('input')!;
+  await user.upload(input, file);
+  rerender(view());
+  expect(result.current.getValues('picture')).toBe(file);
+  expect(input.files?.[0]).toBe(file);
+  act(() => result.current.reset({ picture: null }));
+  expect(input.files).toHaveLength(0);
+  expect(input.value).toBe('');
+  expect(live.size).toBe(0);
+  await user.upload(input, file);
+  expect(result.current.getValues('picture')).toBe(file);
+  const replacement = image('same.png');
+  act(() => result.current.setValue('picture', replacement));
+  expect(input.files).toHaveLength(0);
+  expect(result.current.getValues('picture')).toBe(replacement);
+});
+
+it('clears the native batch after removing a selected file without clearing retained RHF files', async () => {
+  const user = userEvent.setup();
+  const a = image('a.png');
+  const b = image('b.png');
+  const { result } = renderHook(() => useUpload(['existing.png']));
+  const { container, getByRole } = render(
+    <FormProvider {...result.current}>
+      <FieldUpload name="picture" multiple />
+    </FormProvider>
+  );
+  const input = container.querySelector('input')!;
+  await user.upload(input, [a, b]);
+  expect(input.files).toHaveLength(2);
+  await user.click(getByRole('button', { name: 'Remove a.png' }));
+  expect(input.files).toHaveLength(0);
+  expect(result.current.getValues('picture')).toEqual(['existing.png', b]);
+});
 
 it.each([
   { name: 'Box', Field: FieldUploadBox },

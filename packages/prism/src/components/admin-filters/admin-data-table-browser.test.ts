@@ -46,7 +46,7 @@ async function checkBulkActions(page: Page, read: (state: string) => Promise<voi
         await region.focus();
         await page.keyboard.press('Tab');
         await page.keyboard.press('Space');
-        const count = page.getByText(locale === 'ru' ? 'Выбрано строк: 2' : '2 rows selected');
+        const count = page.getByText(locale === 'ru' ? 'Выбрано строк: 25' : '25 rows selected');
         // The paper clips overflowing content, so a document-width check
         // alone passes even when the second action is partly hidden.
         expect(await count.evaluate(node => {
@@ -59,6 +59,19 @@ async function checkBulkActions(page: Page, read: (state: string) => Promise<voi
               item.scrollWidth <= item.clientWidth + 1 && item.scrollHeight <= item.clientHeight + 1;
           });
         }), name).toBe(true);
+        // The pager follows all selected rows. Verify actual keyboard
+        // entry from the last box while the bulk bar is still visible.
+        await region.getByRole('checkbox').last().focus();
+        await page.keyboard.press('Tab');
+        const size = page.getByRole('combobox');
+        expect(await size.evaluate(node => document.activeElement === node && node.textContent === '25'), name).toBe(true);
+        await page.keyboard.press('Tab');
+        expect(await page.locator('[data-mui-pagination-action="next"]').evaluate(node => {
+          const box = node.getBoundingClientRect(), style = getComputedStyle(node);
+          const ring = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+          return document.activeElement === node && ring > 0 && box.top >= ring && box.bottom + ring <= innerHeight + 1;
+        }), name).toBe(true);
+        expect(await page.getByText(locale === 'ru' ? '1–25 из 46' : '1–25 of 46').isVisible(), name).toBe(true);
         await region.focus();
         for (const action of ['publish', 'review']) {
           await page.keyboard.press('Shift+Tab');
@@ -72,8 +85,10 @@ async function checkBulkActions(page: Page, read: (state: string) => Promise<voi
               && box.top - ring >= 0 && box.bottom + ring <= innerHeight;
           }), name + ' ' + action).toBe(true);
           await page.keyboard.press('Enter');
-          expect(await page.title(), name).toBe(action + '-2');
+          expect(await page.title(), name).toBe(action + '-25');
         }
+        expect(await count.count(), name).toBe(0);
+        expect(await region.evaluate(node => document.activeElement === node && node.matches(':focus-visible')), name).toBe(true);
       }
     }
   }

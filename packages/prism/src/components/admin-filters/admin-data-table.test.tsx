@@ -368,6 +368,51 @@ describe('AdminDataTable', () => {
     expect(screen.getByRole('button', { name: 'Delete 2' })).toBeInTheDocument();
   });
 
+  it.each(['clear', 'delete all', 'refresh'])('returns lost bulk focus to the results on %s', reason => {
+    const props = { columns, data: rows, total: rows.length, page: 0, pageSize: 25, onPageChange: vi.fn(),
+      selectable: true, dense: true, selectedKeys: new Set(['a']), bulkActions: () => <button>Review</button> };
+    const { rerender } = render(<AdminDataTable {...props} />);
+    const viewport = screen.getByRole('region');
+    screen.getByRole('button', { name: 'Review' }).focus();
+    rerender(<AdminDataTable {...props} refreshing={reason === 'refresh'}
+      {...(reason === 'clear' && { selectedKeys: new Set<string>() })}
+      {...(reason === 'delete all' && { data: [], total: 0 })} />);
+    expect(screen.queryByRole('button', { name: 'Review' })).toBeNull();
+    expect(viewport).toHaveFocus();
+    rerender(<AdminDataTable {...props} />);
+    expect(viewport).toHaveFocus();
+    expect(props.onPageChange).not.toHaveBeenCalled();
+  });
+
+  it.each(['filter', 'dialog'])('never steals focus from a %s on a late selection clear', destination => {
+    const view = (selected: boolean) => <>
+      <button>Filter</button>
+      <AdminDataTable columns={columns} data={rows} total={rows.length} page={0} pageSize={25}
+        onPageChange={() => {}} selectable selectedKeys={new Set(selected ? ['a'] : [])}
+        bulkActions={() => <button>Review</button>} />
+      {destination === 'dialog' && createPortal(
+        <div role="dialog" aria-modal="true"><button>Cancel</button></div>, document.body
+      )}
+    </>;
+    const { rerender } = render(view(true));
+    screen.getByRole('button', { name: 'Review' }).focus();
+    const target = screen.getByRole('button', { name: destination === 'dialog' ? 'Cancel' : 'Filter' });
+    target.focus();
+    rerender(view(false));
+    expect(target).toHaveFocus();
+  });
+
+  it('leaves restoration to a portalled dialog rendered by a bulk action', () => {
+    const props = { columns, data: rows, total: rows.length, page: 0, pageSize: 25, onPageChange: vi.fn(),
+      selectable: true, selectedKeys: new Set(['a']), bulkActions: () => createPortal(
+        <div role="dialog" aria-modal="true"><button>Cancel</button></div>, document.body
+      ) };
+    const { rerender } = render(<AdminDataTable {...props} />);
+    screen.getByRole('button', { name: 'Cancel' }).focus();
+    rerender(<AdminDataTable {...props} selectedKeys={new Set()} />);
+    expect(screen.getByRole('region')).not.toHaveFocus();
+  });
+
   // --- Pagination ---------------------------------------------------------
 
   it('keeps navigation but hides the size selector for a fixed page size', async () => {

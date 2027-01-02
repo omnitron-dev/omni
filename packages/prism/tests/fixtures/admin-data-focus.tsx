@@ -60,18 +60,24 @@ function DensePager() {
     onPageChange={() => {}} onPageSizeChange={setSize} />;
 }
 
+const requests = Array.from({ length: 46 }, (_, index) => ({ id: String(index + 1) }));
+
 function BulkSelection({ ru }: { ru: boolean }) {
   const [keys, setKeys] = useState(new Set<string>());
-  return <AdminDataTable selectable selectedKeys={keys} onSelectionChange={setKeys}
-    data={rows} rowKey={row => row.id} scrollLabel="Items" total={rows.length} page={0} pageSize={20} onPageChange={() => {}}
+  const [size, setSize] = useState(25);
+  return <AdminDataTable dense selectable selectedKeys={keys} onSelectionChange={setKeys} maxHeight={230}
+    data={requests.slice(0, size)} rowKey={row => row.id} scrollLabel="Items" total={requests.length}
+    page={0} pageSize={size} onPageChange={() => {}} onPageSizeChange={setSize}
     columns={[{ key: 'id', header: 'Name', render: row => row.id }]}
+    paginationLabels={{ rowsPerPage: ru ? 'Строк на странице:' : 'Rows per page:',
+      displayedRows: ({ from, to, count }) => `${from}–${to} ${ru ? 'из' : 'of'} ${count}` }}
     selectionLabels={{ selectedCount: count => ru ? `Выбрано строк: ${count}` : `${count} rows selected` }}
     bulkActions={selected => <>
-      <Button size="small" variant="outlined" onClick={() => { document.title = 'review-' + selected.size; }}>
-        {ru ? 'Отправить на проверку' : 'Send for review'}
+      <Button size="small" variant="outlined" onClick={() => { document.title = 'review-' + selected.size; setKeys(new Set()); }}>
+        {ru ? 'Отправить выбранные заявки на проверку' : 'Send selected requests for review'}
       </Button>
       <Button size="small" variant="contained" onClick={() => { document.title = 'publish-' + selected.size; }}>
-        {ru ? 'Опубликовать выбранные' : 'Publish selected items'}
+        {ru ? 'Опубликовать изменения для выбранных заявок' : 'Publish changes to the selected requests'}
       </Button>
     </>} />;
 }

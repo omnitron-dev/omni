@@ -370,11 +370,16 @@ export function AdminDataTable<T>({
   const pager = useRef<HTMLDivElement>(null);
   const emptyPrevious = useRef<HTMLButtonElement>(null);
   const pageRequest = useRef<{ page: number; direction: 'previous' | 'next' } | null>(null);
-  const pagerTarget = useRef<HTMLElement | null>(null);
-  const pagerFocus = {
-    onFocusCapture(event: FocusEvent<HTMLElement>) { pagerTarget.current = event.target; },
+  const controlTarget = useRef<HTMLElement | null>(null);
+  const controlFocus = {
+    onFocusCapture(event: FocusEvent<HTMLElement>) {
+      // Keep tracking the pager's portalled size menu. A dialog opened
+      // from a bulk action, on the other hand, owns its own focus.
+      controlTarget.current = event.currentTarget === pager.current || event.currentTarget.contains(event.target)
+        ? event.target : null;
+    },
     onBlurCapture(event: FocusEvent<HTMLElement>) {
-      if (event.relatedTarget || !unavailable(event.target)) pagerTarget.current = null;
+      if (event.relatedTarget || !unavailable(event.target)) controlTarget.current = null;
     },
   };
   const scope = useMemo(() => ({ page, pageSize, sortBy, sortOrder }), [page, pageSize, sortBy, sortOrder]);
@@ -382,17 +387,17 @@ export function AdminDataTable<T>({
   const restoring = useRef(false);
   const cancelReturn = () => { parked.current = null; pageRequest.current = null; };
   useLayoutEffect(() => {
-    const action = pagerTarget.current;
+    const action = controlTarget.current;
     const request = pageRequest.current;
     if (!refreshing && !parked.current && !action && !request) return;
     const body = bodyRef.current;
     const viewport = viewportElement.current;
     if (!body || !viewport) return;
     const active = body.ownerDocument.activeElement;
-    // MUI can move focus to the opposite arrow. Fall back to the results
-    // when both arrows are disabled or the focused control disappeared.
+    // Clearing a selection removes its focused action. Reuse the pager's
+    // fallback only if focus hasn't moved elsewhere in the meantime.
     if (action && unavailable(action)) {
-      pagerTarget.current = null;
+      controlTarget.current = null;
       if (active === action || active === body.ownerDocument.body) viewport.focus({ preventScroll: true });
     }
     // A first read removes pagination. Resume keyboard paging only if the
@@ -494,7 +499,7 @@ export function AdminDataTable<T>({
   const handlePageChange = useCallback(
     (event: React.MouseEvent<HTMLElement> | null, newPage: number) => {
       if (busy) return;
-      pageRequest.current = event?.detail === 0 && event.currentTarget === pagerTarget.current
+      pageRequest.current = event?.detail === 0 && event.currentTarget === controlTarget.current
         ? { page: newPage, direction: newPage > page ? 'next' : 'previous' } : null;
       onPageChange(newPage);
     },
@@ -575,6 +580,7 @@ export function AdminDataTable<T>({
       )}
       {showBulkBar && (
         <Stack
+          {...controlFocus}
           direction="row"
           spacing={2}
           useFlexGap
@@ -583,6 +589,8 @@ export function AdminDataTable<T>({
             flexWrap: 'wrap',
             overflowWrap: 'anywhere',
             '& > *': { maxWidth: '100%' },
+            // Keyboard scrolling must leave room for the focus outline.
+            '& :is(button, a, [tabindex])': { scrollMarginBlock: '6px' },
             px: 2,
             py: 1,
             borderBottom: (theme) => `1px solid ${theme.palette.divider}`,
@@ -753,7 +761,7 @@ export function AdminDataTable<T>({
             {loadError && <Typography variant="caption">{loadError}</Typography>}
           </Box>
           {page > 0 && (
-            <Button ref={emptyPrevious} {...pagerFocus} type="button" disabled={busy} onClick={event => handlePageChange(event, page - 1)}>
+            <Button ref={emptyPrevious} {...controlFocus} type="button" disabled={busy} onClick={event => handlePageChange(event, page - 1)}>
               {paginationLabels?.previousPage ?? 'Previous page'}
             </Button>
           )}
@@ -765,7 +773,7 @@ export function AdminDataTable<T>({
           // alive. Discard any uncommitted option when a read interrupts it.
           key={busy ? 'pending' : 'ready'}
           ref={pager}
-          {...pagerFocus}
+          {...controlFocus}
           component="div"
           disabled={busy}
           count={total}
@@ -779,6 +787,7 @@ export function AdminDataTable<T>({
           sx={{
             borderTop: (theme) => `1px solid ${theme.palette.divider}`,
             '& .MuiTablePagination-displayedRows, & .MuiTablePagination-selectLabel': { fontSize: '0.8rem' },
+            '& [data-mui-pagination-action], & [role="combobox"]': { scrollMarginBlock: '6px' },
           }}
         />
       )}

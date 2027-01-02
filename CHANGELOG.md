@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.48] - 2027-01-02
+
 ### Added
 
 - Trusted schedulers can retain the proof and review of an approved storage job and inspect the outstanding reservation by ID after a lost reply. The read checks both the journal and the live owner without submitting the operation again.

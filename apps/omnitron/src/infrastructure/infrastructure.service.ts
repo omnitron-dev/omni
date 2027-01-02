@@ -36,6 +36,7 @@ import type { PresetRegistry } from './presets/registry.js';
 import { createDefaultRegistry } from './presets/index.js';
 import { PhantomEndpointJanitor } from './phantom-endpoint-janitor.js';
 import { internalGroups } from './internal-network.js';
+import { verifyInternalVolumes } from './internal-volumes.js';
 import { inspectExistingInfrastructure, planLegacyContainer, reviewPreservedInventory, preservationFailure, preservationIssues, reviewExistingContainers } from './existing-containers.js';
 import type { ExistingInfrastructureReview } from '../shared/dto/project.js';
 import { LOCAL_INFRA_HOST } from '../shared/local-infra-host.js';
@@ -43,6 +44,8 @@ import {
   isDockerAvailable,
   getContainerState,
   inspectInternalGroup,
+  internalDocker,
+  verifyInternalLaunch,
   reviewedContainerState,
   createContainer,
   startContainer,
@@ -1049,6 +1052,10 @@ export class InfrastructureService {
     }
     const action = this.computeAction(desired, actual);
     this.assertStartAction(action, mode);
+    if (desired.internalNetwork && actual && action.type !== 'recreate') {
+      await verifyInternalLaunch(desired, actual);
+      await verifyInternalVolumes(desired, actual, actual.status === 'created' ? 'created' : 'running', undefined, internalDocker);
+    }
     // A container that was created, started or recreated is listening on a
     // NEW socket. Applications already running hold pools pointing at the
     // old one, and a titan liveness probe does not notice — the app answers
@@ -1073,16 +1080,20 @@ export class InfrastructureService {
         await startContainer(id!);
         break;
 
-      case 'recreate':
+      case 'recreate': {
         assertReplacementVolumes(desired, actual!);
         await ensureImage(desired.image);
+        const retained = desired.internalNetwork
+          ? await verifyInternalVolumes(desired, actual!, actual!.status === 'created' ? 'created' : 'running', undefined, internalDocker)
+          : undefined;
         this.logger.info(
           { service: desired.name, reason: action.reason },
           'Recreating service'
         );
         await removeContainer(id!, { graceful: true });
-        expectedId = await this.createAndStart(desired);
+        expectedId = await this.createAndStart(desired, retained);
         break;
+      }
 
       case 'remove':
         await removeContainer(action.containerId, { graceful: true });
@@ -1129,6 +1140,10 @@ export class InfrastructureService {
       this.logger.warn({ service: desired.name, nativeCheck: confirmed.healthCheck, failures, backoffMs },
         'Confirmed sustained native health failure — restarting container');
       try {
+        if (desired.internalNetwork) {
+          await verifyInternalLaunch(desired, confirmed);
+          await verifyInternalVolumes(desired, confirmed, 'running', undefined, internalDocker);
+        }
         await restartContainer(ownedContainerId(desired, confirmed));
       } catch (err) {
         this.logger.error({ service: desired.name, error: describeError(err, 0, Object.values(desired.environment)), failures, backoffMs },
@@ -1144,8 +1159,8 @@ export class InfrastructureService {
     return planContainerAction(desired, actual, this.state.services[desired.name]?.specHashMigration);
   }
 
-  private async createAndStart(desired: ResolvedContainer): Promise<string> {
-    const id = await createContainer(desired, { fullId: true });
+  private async createAndStart(desired: ResolvedContainer, retained?: string): Promise<string> {
+    const id = await createContainer(desired, { fullId: true, ...(retained && { internalVolumeReceipt: retained }) });
     this.logger.info({ service: desired.name, containerId: id }, 'Container created');
 
     return id;

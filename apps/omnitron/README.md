@@ -677,6 +677,57 @@ Installed bootstrap applications repeat release and runtime verification before 
 
 Application entries do not replicate a whole application with `instances`. Author configuration and activation targets containing a value other than `1` are refused before infrastructure changes, owner stop fences or launch. This includes imported releases. Historical process observations remain readable. Configure `process.instances` in `defineSystem()` and resize a declared pool with `omnitron scale <app> <count> --process <pool>`. The application's instance count remains `1`; process observations report the actual worker counts.
 
+### Verify a private group of installed services
+
+For an installed application that relies on a private Docker bridge, declare
+`docker.network: { name: 'sandbox', internal: true }` on every service in the
+group. Use one complete group per consuming application, dedicated named
+volumes, and TCP ports bound to `127.0.0.1`. The bridge belongs to the
+project and stack. A change of service network mode needs an explicit variant
+for the selected provisioner. Where the original variant supplies the command
+or entrypoint, supply the replacement too.
+
+All members must be required. Set `critical: true` in the stack's service
+override to require an otherwise optional service on this stack alone.
+Allocate new named volumes on the local rootless engine. The owner checks
+each new volume for emptiness and exclusive use and disables image data
+copying. It checks the original allocation on subsequent starts. A volume
+with the same name and a different backing directory fails verification.
+Retain the verified predecessor for a managed container replacement.
+
+Use the verified bootstrap adapter and execution owner from the same qualified
+delivery. During dependency initialization the application can query the
+injected `RUNTIME_CONTEXT` before opening a connection.
+
+```ts
+if (runtime.state !== 'verified' || !runtime.observeInternalGroup) {
+  throw new Error('This worker cannot confirm its service group');
+}
+const reading = await runtime.observeInternalGroup('sandbox');
+if (reading.project !== expectedProject || reading.stack !== expectedStack) {
+  throw new Error('Unexpected service owner');
+}
+```
+
+Compare the returned `consumer` with the intended release and the
+`observation.containers` with the application's reviewed service inventory.
+Check the application protocol and effective network at the verified endpoints
+before beginning work. An internal Docker network cannot establish the
+application's ledger identity or prove a transaction succeeded.
+
+Before spawning any worker, the execution owner checks group membership,
+the effective entrypoint and arguments, mount identity, privileges and port
+bindings. It probes each loopback listener and reads the group again. Each
+subsequent request repeats these checks against the same launch, including
+container IDs and start times. Restart the application through the orchestrator
+after replacing or restarting a group member. The application receives only
+the verified inventory. Command arguments stay with the owner. Some
+engines cannot publish loopback ports on an internal bridge. An unreachable
+listener, a changed generation or a lost parent connection fails the check.
+Keep dependent operations disabled on failure. Repeat the observation after
+an interruption and before a new operation. A reading grants no lease or
+access to the engine. Each worker can have one request in flight.
+
 ### Bind a worker-local port
 
 In `defineSystem()`, a process or application can declare `async afterCreate(app, RootModule)` in its hooks. Omnitron calls it after `Application.create` and before startup. For a class entry, `RootModule` is the exact constructor passed to Titan, including for named exports. Use it to bind a private application port in the worker's module. Importing the same source from an independently bundled bootstrap can give you a different class with separate state.

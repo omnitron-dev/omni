@@ -6,6 +6,7 @@ import { Errors } from '@omnitron-dev/titan/errors';
 import type { IEcosystemAppEntry, IEcosystemConfig } from './types.js';
 import { DEFAULT_ECOSYSTEM } from './defaults.js';
 import { validateReadiness } from '../health/contracts.js';
+import { validateServiceOverrides } from '../infrastructure/service-binding.js';
 import { assertReleaseArtifactReference, validRequestOnlyEntry } from '../release/origin.js';
 
 /** Validate declarations and activation targets, without rewriting historical observations. */
@@ -16,6 +17,7 @@ export function assertApplicationInstances(entry: IEcosystemAppEntry): void {
 }
 
 export function defineEcosystem(config: Partial<IEcosystemConfig> & Pick<IEcosystemConfig, 'apps'>): IEcosystemConfig {
+  for (const stack of Object.values(config.stacks ?? {})) validateServiceOverrides(stack.serviceOverrides);
   for (const app of config.apps) {
     assertApplicationInstances(app);
     if (app.requestOnlyEntry !== undefined &&

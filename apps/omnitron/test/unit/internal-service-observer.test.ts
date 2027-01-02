@@ -47,7 +47,7 @@ it('rejects a missing owner before launching a process that needs internal servi
   expect(internalServicePlan(origin, execution, app, declared, [service('writer')])?.group).toBe(group);
 });
 
-it('refuses siblings, partial groups and mixed destinations', () => {
+it('refuses siblings, partial groups and mixed destinations', async () => {
   expect(plan(service('unrelated'))).toBeUndefined();
   expect(() => plan(service('queue'), service('unrelated'))).toThrow(/complete/);
   expect(() => plan(service('queue'), service('writer', 'another'))).toThrow(/complete/);
@@ -55,20 +55,22 @@ it('refuses siblings, partial groups and mixed destinations', () => {
   other.labels['omnitron.stack'] = 'foreign';
   expect(() => plan(other)).toThrow(/complete/);
   const fence = () => () => {};
-  expect(() => internalServiceObserver({ ...launch(), name: 'another' }, binding, fence)).toThrow(/scope/);
-  expect(() => internalServiceObserver(launch(), { ...binding, consumer: { ...consumer, app: 'other' } }, fence)).toThrow(/scope/);
+  await expect(internalServiceObserver({ ...launch(), name: 'another' }, binding, fence)).rejects.toThrow(/scope/);
+  await expect(internalServiceObserver(launch(), { ...binding, consumer: { ...consumer, app: 'other' } }, fence)).rejects.toThrow(/scope/);
 });
 
 it('rechecks each request for the exact consumer and public stack, ignoring selectors from a child', async () => {
   const inspect = vi.fn(async () => reading);
   const owner = launch();
-  const observe = internalServiceObserver(owner, binding, () => () => {}, inspect)!;
+  const observe = (await internalServiceObserver(owner, binding, () => () => {}, inspect))!;
   owner.internalServices!.origin.stack = 'other';
   const extra = { ...request(), stack: 'other', group: 'other' };
   await expect(observe(extra)).resolves.toMatchObject({ ...origin, consumer, observation: reading });
   await expect(observe(request())).resolves.toMatchObject({ ...origin, consumer });
-  expect(inspect).toHaveBeenCalledTimes(2);
+  expect(inspect).toHaveBeenCalledTimes(3);
   inspect.mockResolvedValueOnce({ ...reading, group: 'changed' });
+  await expect(observe(request())).rejects.toThrow(/changed/);
+  inspect.mockResolvedValueOnce({ ...reading, networkId: 'f'.repeat(64) });
   await expect(observe(request())).rejects.toThrow(/changed/);
 });
 
@@ -80,7 +82,11 @@ it('discards a late observation after restart, stop or loss of the child', async
     return () => { if (revision !== expected) throw Error('retired'); };
   };
   const inspect = vi.fn(async () => { revision++; return reading; });
-  const observe = internalServiceObserver(launch(), binding, fence, inspect)!;
+  await expect(internalServiceObserver(launch(), binding, fence, inspect)).rejects.toThrow(/retired/);
+  inspect.mockResolvedValueOnce(reading);
+  const observe = (await internalServiceObserver(launch(), binding, fence, inspect))!;
+  expect(inspect).toHaveBeenCalledTimes(2);
+  inspect.mockClear();
   await expect(observe(request())).rejects.toThrow(/retired/);
   inspect.mockImplementationOnce(async () => { controller.abort(); return reading; });
   await expect(observe(controller)).rejects.toThrow();

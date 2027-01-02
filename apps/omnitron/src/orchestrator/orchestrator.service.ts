@@ -3270,7 +3270,7 @@ export class OrchestratorService extends EventEmitter {
     const deferred = topology.filter(p => p.activation === 'after-ready');
     const installed = this.installedLaunches.get(handle);
     const observeInternalServices = installed && beforeSpawn && entry.internalServices
-      ? internalServiceObserver(entry, installed.binding, () => {
+      ? await internalServiceObserver(entry, installed.binding, () => {
         const check = this.releaseObservationFence(handle);
         return () => {
           check();

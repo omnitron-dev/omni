@@ -18,8 +18,9 @@ import { CONFIG_ROOT_PREFIX } from './shipped-config.js';
 import { nativeHealthCheck, type NativeProbeSchedule } from './health-recovery.js';
 import { stopGrace } from './container-lifecycle.js';
 import { mountSourceMatches, ownedContainerId } from './owned-container.js';
-import { assertOrdinaryNetwork, internalLabels, observedInternalOwner, probeInternalPort, readInternalBridge,
-  validateInternalNetwork, verifyInternalEndpoint, type InternalBridge } from './internal-network.js';
+import { assertOrdinaryNetwork, internalLabels, internalProcessPin, observedInternalOwner, probeInternalPort, readInternalBridge,
+  validateInternalNetwork, verifyInternalEndpoint, verifyInternalProcess, type InternalBridge, type InternalProcessPin } from './internal-network.js';
+import { prepareInternalVolumes, verifyInternalVolumes } from './internal-volumes.js';
 import { HostIngressService } from './host-ingress.service.js';
 import type { CredentialVolumeState } from './service-credentials.js';
 import { DEFAULT_PORT_BIND_HOST } from './types.js';
@@ -529,14 +530,19 @@ async function inspectContainers(names: string[], strict = false, signal?: Abort
 
 type NativePortBindings = Record<string, Array<{ HostPort?: string; HostIp?: string }> | null>;
 
-// Creation needs identity, bindings and enforced limits. Keep environment,
-// command lines and health-check output outside this structured response.
-const creationInspectFormat = (mounts: boolean) => `[{
+// Argument inspection is private to the trusted internal group reader. Never request
+// environments or health-check output, and never return the unprojected container.
+const creationInspectFormat = (mounts: boolean, processProof: boolean) => `[{
   "Id":{{json .Id}},"Name":{{json .Name}},"Image":{{json .Image}},
-  "Config":{"Image":{{json .Config.Image}},"Labels":{{json .Config.Labels}},"StopTimeout":{{json (index .Config "StopTimeout")}}},
+  ${processProof ? '"Path":{{json .Path}},"Args":{{json .Args}},"ExecIDs":{{json .ExecIDs}},' : ''}
+  "Config":{"Image":{{json .Config.Image}},"Labels":{{json .Config.Labels}},
+    ${processProof ? '"Cmd":{{json (index .Config "Cmd")}},"Entrypoint":{{json (index .Config "Entrypoint")}},"User":{{json .Config.User}},"WorkingDir":{{json .Config.WorkingDir}},' : ''}
+    "StopTimeout":{{json (index .Config "StopTimeout")}}},
   ${mounts ? '"Mounts":[{{range $i, $m := .Mounts}}{{if $i}},{{end}}{"Type":{{json $m.Type}},{{if eq $m.Type "volume"}}"Name":{{json $m.Name}},{{end}}"Source":{{json $m.Source}},"Destination":{{json $m.Destination}},"RW":{{json $m.RW}}}{{end}}],' : ''}
   "State":{"Status":{{json .State.Status}},"StartedAt":{{json .State.StartedAt}}{{with (index .State "Health")}},"Health":{"Status":{{json .Status}}}{{end}}},
   "HostConfig":{"PortBindings":{{json .HostConfig.PortBindings}},"NetworkMode":{{json .HostConfig.NetworkMode}},
+    ${processProof ? ['Privileged', 'PublishAllPorts', 'CapAdd', 'Devices', 'DeviceRequests', 'ExtraHosts', 'VolumesFrom',
+      'PidMode', 'UTSMode', 'IpcMode', 'UsernsMode', 'SecurityOpt'].map(key => `"${key}":{{json (index .HostConfig "${key}")}},`).join('') : ''}
     "Memory":{{json .HostConfig.Memory}},"MemoryReservation":{{json .HostConfig.MemoryReservation}},
     "NanoCpus":{{json .HostConfig.NanoCpus}},"ShmSize":{{json .HostConfig.ShmSize}},
     "CpuPeriod":{{json .HostConfig.CpuPeriod}},"CpuQuota":{{json .HostConfig.CpuQuota}}},
@@ -547,7 +553,11 @@ interface NativeContainerObservation {
   Id?: string;
   Image?: string;
   Name?: string;
-  Config?: { Image?: string; Labels?: Record<string, string>; StopTimeout?: number | null; Healthcheck?: NativeProbeSchedule };
+  Path?: string;
+  Args?: unknown;
+  ExecIDs?: unknown;
+  Config?: { Image?: string; Labels?: Record<string, string>; StopTimeout?: number | null; Healthcheck?: NativeProbeSchedule;
+    Cmd?: unknown; Entrypoint?: unknown; User?: string; WorkingDir?: string };
   State?: { Status?: string; StartedAt?: string; ExitCode?: number; Error?: string; OOMKilled?: boolean;
     Health?: { Status?: string; Log?: unknown[] } };
   HostConfig?: Record<string, unknown> & { PortBindings?: NativePortBindings };
@@ -612,9 +622,10 @@ export function containerObservation(info: NativeContainerObservation, name: str
 }
 
 /** Native inspection by name or immutable ID. Only a precise Docker absence reply establishes absence. */
-async function inspectDockerContainer(ref: string, mounts: boolean, id?: string, timeout?: number, strictAbsence = false, host?: string) {
+async function inspectDockerContainer(ref: string, mounts: boolean, id?: string, timeout?: number, strictAbsence = false, host?: string,
+  processProof = false) {
   try {
-    const args = ['container', 'inspect', '--format', creationInspectFormat(mounts), '--', ref];
+    const args = ['container', 'inspect', '--format', creationInspectFormat(mounts, processProof), '--', ref];
     if (host) args.unshift('--host', host);
     const result = await executeDocker(args, {
       ...(timeout !== undefined && { timeout }), redactOutput: false,
@@ -637,6 +648,29 @@ async function inspectDockerContainer(ref: string, mounts: boolean, id?: string,
   }
 }
 
+/** Drop the original Docker error as well as its cause: either may include the command output. */
+async function inspectInternalContainer(ref: string, id?: string, timeout = 5000) {
+  try { return await inspectDockerContainer(ref, true, id, timeout, false, undefined, true); }
+  catch { throw Error('Internal process inspection failed'); }
+}
+
+/** Existing containers can be started or restarted without a new Docker create.
+ * Reopen the exact ID and verify its immutable process before either effect. */
+export async function verifyInternalLaunch(config: ResolvedContainer, actual: ContainerState): Promise<void> {
+  const owner = validateInternalNetwork(config);
+  const id = ownedContainerId(config, actual);
+  if (!owner || actual.internalNetwork?.group !== owner.group) throw Error('Missing internal group identity');
+  const pin = internalProcessPin(config);
+  const bridge = await readInternalBridge(internalDocker, owner);
+  const raw = await inspectInternalContainer(id, id);
+  if (!raw || raw.Name !== '/' + config.name || raw.State?.Status !== actual.status || raw.State?.StartedAt !== actual.startedAt ||
+      !raw.Image || !/^sha256:[a-f0-9]{64}$/.test(raw.Image) || raw.Config?.Image !== config.image ||
+      raw.Config.Labels?.[SPEC_HASH_SCHEMA_LABEL] !== '2' || raw.Config.Labels[SPEC_HASH_LABEL] !== containerSpecHash(config) ||
+      actual.internalNetwork.id !== bridge.id) throw Error('The existing internal allocation changed before launch');
+  verifyInternalEndpoint(bridge, raw, config);
+  await verifyInternalProcess(internalDocker, pin, config.image, raw);
+}
+
 export async function reviewedContainerState(ref: string, timeout?: number) {
   const byId = /^[a-f0-9]{64}$/.test(ref);
   const raw = await inspectDockerContainer(ref, true, byId ? ref : undefined, timeout);
@@ -644,7 +678,7 @@ export async function reviewedContainerState(ref: string, timeout?: number) {
   return raw ? verifiedObservation(raw, ref, true) : null;
 }
 
-async function internalDocker(args: string[]) {
+export async function internalDocker(args: string[]) {
   return (await executeDocker(args, { timeout: 5000, redactOutput: false })).stdout;
 }
 
@@ -669,6 +703,7 @@ export interface InternalGroupPin extends Pick<ResolvedContainer, 'name' | 'imag
   network: string;
   internalNetwork: string;
   hash: string;
+  process: InternalProcessPin;
 }
 
 const pinLabels = ['omnitron.managed', 'omnitron.project', 'omnitron.stack', 'omnitron.service', 'omnitron.app', 'omnitron.internal'];
@@ -689,7 +724,7 @@ export function pinInternalGroup(configs: readonly ResolvedContainer[]): Interna
         ...(cpus !== undefined && { cpus }), ...(shmSize !== undefined && { shmSize }),
       } }),
       ...(spec.shmSize !== undefined && { shmSize: spec.shmSize }),
-      hash: containerSpecHash(spec),
+      hash: containerSpecHash(spec), process: internalProcessPin(spec),
     };
   });
   groupOwner(pins);
@@ -709,7 +744,7 @@ async function readGroup(expected: readonly InternalGroupPin[], bridge: Internal
   const containers: InternalGroupObservation['containers'] = [];
   if (bridge.members.size !== expected.length) throw Error('Unexpected membership of the internal group');
   for (const config of expected) {
-    const raw = await inspectDockerContainer(config.name, true, undefined, 5000);
+    const raw = await inspectInternalContainer(config.name);
     if (!raw || raw.State?.Status !== 'running' || !raw.Image || !/^sha256:[a-f0-9]{64}$/.test(raw.Image) ||
         !raw.State.StartedAt || !Number.isFinite(Date.parse(raw.State.StartedAt)))
       throw Error('Cannot verify the running internal group');
@@ -722,6 +757,8 @@ async function readGroup(expected: readonly InternalGroupPin[], bridge: Internal
         config.volumes.some(v => !actual.mounts!.some(m => m.type === 'volume' && m.name === v.source &&
           m.target === v.target && m.readOnly === !!v.readonly)))
       throw Error('Internal container specification, image or volume identity differs');
+    await verifyInternalProcess(internalDocker, config.process, config.image, raw);
+    await verifyInternalVolumes(config, actual, 'running', undefined, internalDocker);
     containers.push({ id, name: config.name, imageId: raw.Image, status: 'running', startedAt: raw.State.StartedAt,
       volumes: config.volumes.map(v => ({ name: v.source, target: v.target, readonly: !!v.readonly })),
       ports: config.ports.map(p => ({ host: p.host, container: p.container, bindHost: '127.0.0.1' })) });
@@ -1034,7 +1071,7 @@ export async function describeBindFailure(
 /**
  * Create and start a container from a resolved config.
  */
-export async function createContainer(config: ResolvedContainer, options: { fullId?: boolean; pull?: 'never' } = {}): Promise<string> {
+export async function createContainer(config: ResolvedContainer, options: { fullId?: boolean; pull?: 'never'; internalVolumeReceipt?: string } = {}): Promise<string> {
   return provisionContainer(config, options);
 }
 
@@ -1070,9 +1107,12 @@ export async function preparedContainer(config: ResolvedContainer, action: Prepa
   return provisionContainer(config, { fullId: true, pull: 'never' }, action);
 }
 
-async function provisionContainer(config: ResolvedContainer, options: { fullId?: boolean; pull?: 'never' }, staged?: PreparedContainerAction): Promise<string> {
+async function provisionContainer(config: ResolvedContainer, options: { fullId?: boolean; pull?: 'never'; internalVolumeReceipt?: string }, staged?: PreparedContainerAction): Promise<string> {
   const resources = containerResources(config);
   const internal = validateInternalNetwork(config);
+  const processPin = internal && internalProcessPin(config);
+  if (Object.hasOwn(config.labels, 'omnitron.internal-volumes') || (!internal && options.internalVolumeReceipt !== undefined))
+    throw Error('Internal volume receipts are owned by the internal group provisioner');
   if (internal && staged) throw Error('Internal services require a stack deployment');
   const bridge = internal && await readInternalBridge(internalDocker, internal, true);
   if (bridge) {
@@ -1095,7 +1135,8 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
   // Ensure volumes exist. A `configroot:` source is a shipped directory this
   // node has no copy of (`shipped-config.ts`), not a volume to create: it
   // reaches `docker run`, which refuses it by name.
-  for (const vol of staged ? [] : config.volumes) {
+  const volumeLabels = bridge && await prepareInternalVolumes(config, options.internalVolumeReceipt, internalDocker);
+  for (const vol of staged || bridge ? [] : config.volumes) {
     if (!vol.source.startsWith('/') && !vol.source.startsWith('.') && !vol.source.startsWith(CONFIG_ROOT_PREFIX)) {
       await createVolume(vol.source);
     }
@@ -1130,7 +1171,8 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
 
   // Volumes
   for (const v of config.volumes) {
-    args.push('-v', `${v.source}:${v.target}${v.readonly ? ':ro' : ''}`);
+    if (bridge) args.push('--mount', `type=volume,src=${v.source},dst=${v.target},volume-nocopy${v.readonly ? ',readonly' : ''}`);
+    else args.push('-v', `${v.source}:${v.target}${v.readonly ? ':ro' : ''}`);
   }
 
   // Labels — stamp the desired-spec fingerprint so a later reconcile can
@@ -1138,7 +1180,7 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
   // and recreate instead of silently no-op'ing.
   const creation = staged?.creation ?? randomUUID();
   const labels = { ...(config.labels ?? {}), [SPEC_HASH_LABEL]: containerSpecHash(config),
-    [SPEC_HASH_SCHEMA_LABEL]: '2', 'omnitron.creation': creation, ...(bridge && internalLabels(bridge)) };
+    [SPEC_HASH_SCHEMA_LABEL]: '2', 'omnitron.creation': creation, ...(bridge && internalLabels(bridge)), ...volumeLabels };
   for (const [key, value] of Object.entries(labels)) {
     args.push('--label', `${key}=${value}`);
   }
@@ -1219,7 +1261,8 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
     // Address an acknowledged allocation by immutable ID. Only after a lost
     // create reply is the name needed to discover that ID.
     const ref = id ?? config.name;
-    const raw = await inspectDockerContainer(ref, Boolean(staged || bridge), id, remaining('inspection', id));
+    const raw = bridge ? await inspectInternalContainer(ref, id, remaining('inspection', id))
+      : await inspectDockerContainer(ref, Boolean(staged), id, remaining('inspection', id));
     if (!raw) return null;
     if ((raw.Name !== '/' + config.name && !((staged?.operation === 'publish' || staged?.operation === 'claim') && raw.Name === '/' + staged.stagedName)) ||
         raw.Config?.Labels?.['omnitron.creation'] !== creation)
@@ -1237,6 +1280,9 @@ async function provisionContainer(config: ResolvedContainer, options: { fullId?:
       throw Error('The native mounts differ for the prepared container ' + raw.Id);
     if (staged && !containerResourcesMatch(config, actual)) throw Error('The native resource limits differ for the prepared container ' + raw.Id);
     if (bridge) verifyInternalEndpoint(await readInternalBridge(internalDocker, bridge.owner), raw, config);
+    if (processPin) await verifyInternalProcess(internalDocker, processPin, config.image, raw);
+    if (bridge && (actual.status === 'created' || actual.status === 'running'))
+      await verifyInternalVolumes(config, actual, actual.status, actual.status === 'created' ? options.internalVolumeReceipt : undefined, internalDocker);
     if ((actual.status === 'created' || actual.status === 'running') && publication(raw.HostConfig?.PortBindings, raw.Id) !== 'published')
       throw Error('The configured Docker port bindings differ for ' + raw.Id);
     if (observation && actual.status === 'created') await observation.record({ kind: 'observed', id: raw.Id });

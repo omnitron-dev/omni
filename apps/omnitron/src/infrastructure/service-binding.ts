@@ -51,7 +51,18 @@ type Requirement = {
   bareMetal?: unknown;
 };
 
+function assertCriticalOverride(override?: IServiceOverride): void {
+  if (override && Object.hasOwn(override, 'critical') && override.critical !== true)
+    throw Error('serviceOverrides may only set critical to true');
+}
+
+/** Check every declaration, including services that an application-specific override would mask. */
+export function validateServiceOverrides(overrides?: Record<string, IServiceOverride>): void {
+  for (const override of Object.values(overrides ?? {})) assertCriticalOverride(override);
+}
+
 export function bindService(requirement: Requirement, override?: IServiceOverride | undefined): ServiceBinding {
+  assertCriticalOverride(override);
   // Only omission inherits the declared network. A JSON null is not a choice.
   const networkMode = override?.networkMode === undefined ? requirement.networkMode : override.networkMode;
   const declaredNetwork = networkMode === requirement.networkMode;
@@ -128,9 +139,9 @@ export function bindService(requirement: Requirement, override?: IServiceOverrid
 export function networkVariant<T>(block: { variants?: Record<string, T> }, mode: string | undefined): T | undefined;
 export function networkVariant(block: unknown, mode: string | undefined): (Record<string, unknown> & { ports?: Record<string, number> }) | undefined;
 export function networkVariant(block: unknown, mode: string | undefined): unknown {
-  if (!record(block) || typeof mode !== 'string' || !mode || mode !== mode.trim() || !Object.hasOwn(block, 'variants')) return;
+  if (!record(block) || typeof mode !== 'string' || !mode || mode !== mode.trim() || !Object.hasOwn(block, 'variants')) return undefined;
   const variants = block['variants'];
-  if (!record(variants) || !Object.hasOwn(variants, mode)) return;
+  if (!record(variants) || !Object.hasOwn(variants, mode)) return undefined;
   const variant = variants[mode];
   return record(variant) ? variant : undefined;
 }

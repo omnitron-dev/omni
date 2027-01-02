@@ -738,6 +738,8 @@ export interface IServiceHealthCheck {
  * service to an external provider or customize Docker config.
  */
 export interface IServiceOverride {
+  /** Require readiness in this stack even for an optional service. A stack cannot relax the declaration. */
+  critical?: true;
   /** Override the first native probe budget for this stack, in milliseconds. */
   startupTimeout?: number;
   /** External service — skip provisioning, just connect. */

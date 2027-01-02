@@ -18,7 +18,7 @@ import { healthDurationNs, startupBudget, stopGrace } from './container-lifecycl
 import { shellEscape } from '../shared/shell-escape.js';
 import { gatewayStaticLinkName } from '../services/static-carry-forward.js';
 import { CONFIG_ROOT_PREFIX, shippedMountPath } from './shipped-config.js';
-import { bindService, networkVariant } from './service-binding.js';
+import { bindService, networkVariant, validateServiceOverrides } from './service-binding.js';
 import { internalNetworkSpec, validateInternalNetwork } from './internal-network.js';
 import { DEFAULT_PORT_BIND_HOST } from './types.js';
 import { OMNITRON_HOME } from '../config/defaults.js';
@@ -459,7 +459,7 @@ export function resolveServiceRequirement(
     volumes,
     command: docker.command,
     entrypoint: docker.entrypoint,
-    critical: requirement.critical ?? true,
+    critical: override?.critical === true || (requirement.critical ?? true),
     ...(startupTimeout !== undefined && { startupTimeout: startupBudget(startupTimeout) }),
     ...(docker.stopTimeoutSeconds !== undefined && { stopTimeoutSeconds: stopGrace(docker.stopTimeoutSeconds) }),
     healthCheck,
@@ -500,6 +500,7 @@ export function resolveAppInfrastructure(
   appName?: string,
   configRoots?: ReadonlyMap<string, string>
 ): ResolvedContainer[] {
+  validateServiceOverrides(overrides);
   const containers: ResolvedContainer[] = [];
   const resolved = new Set<string>();
   const pending = new Map(Object.entries(infrastructure));
@@ -515,7 +516,10 @@ export function resolveAppInfrastructure(
       if (depReq) resolve(dep, depReq);
     }
 
-    const override = overrides?.[`${appName}/${name}`] ?? overrides?.[name];
+    const shared = overrides?.[name];
+    const scoped = overrides?.[`${appName}/${name}`];
+    // Selecting an app-specific configuration cannot drop a stack-wide readiness requirement.
+    const override = scoped && shared?.critical ? { ...scoped, critical: true as const } : scoped ?? shared;
     const container = resolveServiceRequirement(name, req, override, appName, configRoots);
     if (container) containers.push(container);
   };

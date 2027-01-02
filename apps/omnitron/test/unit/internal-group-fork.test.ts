@@ -25,19 +25,19 @@ it('binds the runtime reader to this fork before readiness and revokes it on dis
   let reads = 0;
   const inspect = vi.fn(async (pins: readonly InternalGroupPin[]): Promise<InternalGroupObservation> => {
     expect(pins).toEqual(plan.pins);
-    if (++reads === 5) { blocked.resolve(); await release.promise; }
+    if (++reads === 7) { blocked.resolve(); await release.promise; }
     return { group: 'ledger', networkId: 'd'.repeat(64), containers: [{
-      id: (reads === 1 ? 'b' : 'c').repeat(64), name: pins[0]!.name, status: 'running',
+      id: (reads === 3 ? 'c' : 'b').repeat(64), name: pins[0]!.name, status: 'running',
       imageId: 'sha256:' + 'e'.repeat(64), startedAt: '2025-01-01T00:00:00.000Z', volumes: [], ports: [],
     }] };
   });
-  const observeInternalServices = vi.fn(internalServiceObserver({
+  const observeInternalServices = vi.fn((await internalServiceObserver({
     name: 'catalog/deployed/reports', bootstrap: './bootstrap.js', releaseRoot: '/fixture', internalServices: plan,
   }, {
     entrySha256: '1'.repeat(64), treeSha256: '2'.repeat(64), artifactSha256: '3'.repeat(64),
     releaseId: 'producer', manifestSha256: '4'.repeat(64),
     consumer: { app: 'reports', releaseId: 'installed', manifestSha256: 'a'.repeat(64) },
-  }, () => () => {}, inspect)!);
+  }, () => () => {}, inspect))!);
 
   // As in Titan PM's startup tests, use its real fork without a Netron
   // listener. The fixture loads the runtime source through tsx.
@@ -50,13 +50,13 @@ it('binds the runtime reader to this fork before readiness and revokes it on dis
   try {
     handle = await spawner.spawn(file, { startupTimeout: 8000, execArgv: ['--import', import.meta.resolve('tsx/esm')],
       env: { OMNITRON_PROJECT: 'untrusted', OMNITRON_STACK: 'untrusted', TSX_DISABLE_CACHE: '1' }, observeInternalServices });
-    expect(inspect).toHaveBeenCalledOnce();
+    expect(inspect).toHaveBeenCalledTimes(2);
     const exited = once(handle.worker, 'exit');
     const forwarded = vi.fn();
     handle.onMessage!(forwarded);
     await handle.send!({ type: 'check' });
     await Promise.race([blocked.promise, exited.then(() => { throw Error('Reader exited before the final request'); })]);
-    expect(observeInternalServices).toHaveBeenCalledTimes(5);
+    expect(observeInternalServices).toHaveBeenCalledTimes(6);
     for (const [input] of observeInternalServices.mock.calls)
       expect(input).toEqual({ pid: handle.pid, processId: handle.id, signal: expect.any(AbortSignal) });
     const signal = observeInternalServices.mock.lastCall![0].signal;

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { IAppDefinition, IEcosystemAppEntry, IStackConfig } from '../config/types.js';
 import { bindService, networkVariant } from '../infrastructure/service-binding.js';
 import type { ResolvedContainer } from '../infrastructure/types.js';
@@ -58,7 +59,7 @@ export function internalServicePlan(
 
 /** The child supplies no selector, credentials, paths or container references.
  * Re-read native state on every request and reject an observation that crossed a lifecycle boundary. */
-export function internalServiceObserver(
+export async function internalServiceObserver(
   entry: IEcosystemAppEntry,
   binding: InstalledAppBinding,
   fence: () => () => void,
@@ -75,6 +76,13 @@ export function internalServiceObserver(
       pins.some(p => p.internalNetwork !== group || p.labels['omnitron.project'] !== project ||
         p.labels['omnitron.stack'] !== stack))
     throw Error('Invalid installed service group scope');
+  // All workers in this launch share an owner-observed baseline. A replacement
+  // that satisfies the same declaration must not silently join a running app.
+  const checkLaunch = fence();
+  checkLaunch();
+  const initial = structuredClone(await inspect(pins));
+  checkLaunch();
+  if (initial.group !== group) throw Error('Unexpected internal service group at launch');
   return async ({ signal }: { signal: AbortSignal }): Promise<RuntimeInternalGroupObservation> => {
     signal.throwIfAborted();
     const assertCurrent = fence();
@@ -82,7 +90,7 @@ export function internalServiceObserver(
     const observation = await inspect(pins);
     signal.throwIfAborted();
     assertCurrent();
-    if (observation.group !== group) throw Error('Installed service group changed');
+    if (!isDeepStrictEqual(observation, initial)) throw Error('Installed service group changed');
     return { project, stack, consumer: { ...consumer }, observedAt: new Date().toISOString(), observation };
   };
 }

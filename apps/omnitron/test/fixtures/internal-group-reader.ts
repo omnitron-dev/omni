@@ -20,8 +20,10 @@ const next = once(process, 'message');
 process.send!({ type: 'ready' });
 const [message] = await next;
 assert.deepEqual(message, { type: 'check' });
+// A replacement with the same service name and image is outside the launch.
+await assert.rejects(observeInternalGroup('ledger'), failure);
 const current = await observeInternalGroup('ledger');
-assert.equal(current.observation.containers[0]?.id, 'c'.repeat(64));
+assert.equal(current.observation.containers[0]?.id, 'b'.repeat(64));
 await assert.rejects(internalGroupObserver({ ...consumer, manifestSha256: '0'.repeat(64) }, signal)('ledger'), failure);
 await assert.rejects(observeInternalGroup('other'), failure);
 

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { IEcosystemConfig, IStackConfig } from './types.js';
+import { validateServiceOverrides } from '../infrastructure/service-binding.js';
 
 export function readProjectStacks(file: string, project: string): Record<string, IStackConfig> {
   try {
@@ -8,6 +9,7 @@ export function readProjectStacks(file: string, project: string): Record<string,
     if (!stacks || typeof stacks !== 'object' || Array.isArray(stacks)) throw Error('Expected an object of stacks');
     for (const [name, stack] of Object.entries(stacks)) {
       if (!stack || typeof stack !== 'object' || Array.isArray(stack)) throw Error('Invalid stack definition for ' + name);
+      validateServiceOverrides(stack.serviceOverrides);
     }
     return stacks as Record<string, IStackConfig>;
   } catch (error) {
@@ -18,5 +20,6 @@ export function readProjectStacks(file: string, project: string): Record<string,
 
 /** Runtime and release builds resolve the same declarations. The ecosystem file owns a name collision. */
 export function resolveProjectStacks(config: Pick<IEcosystemConfig, 'stacks'>, directory: string, project = directory): Record<string, IStackConfig> {
+  for (const stack of Object.values(config.stacks ?? {})) validateServiceOverrides(stack.serviceOverrides);
   return { ...readProjectStacks(path.join(directory, 'omnitron.stacks.json'), project), ...config.stacks };
 }

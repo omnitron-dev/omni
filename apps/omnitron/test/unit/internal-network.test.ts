@@ -3,6 +3,8 @@ import { once } from 'node:events';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const docker = vi.hoisted(() => ({ execute: vi.fn(), inspect: vi.fn(), probe: vi.fn(), dispose: vi.fn() }));
+const volumes = vi.hoisted(() => ({ prepareInternalVolumes: vi.fn(), verifyInternalVolumes: vi.fn() }));
+vi.mock('../../src/infrastructure/internal-volumes.js', () => volumes);
 vi.mock('@xec-sh/core', () => ({
   DockerAdapter: class { async containerExists() { return true; } inspectContainer = docker.inspect; },
   ExecutionEngine: class { execute = docker.execute; dispose = docker.dispose; },
@@ -11,7 +13,7 @@ vi.mock('../../src/infrastructure/internal-network.js', async original => ({
   ...await original<object>(), probeInternalPort: docker.probe,
 }));
 import { containerSpecHash, createContainer, getContainerState, inspectInternalGroup, inspectPinnedInternalGroup,
-  pinInternalGroup, planContainerAction } from '../../src/infrastructure/container-runtime.js';
+  pinInternalGroup, planContainerAction, verifyInternalLaunch } from '../../src/infrastructure/container-runtime.js';
 import { assertOrdinaryNetwork, internalNetworkSpec, readInternalBridge, validateInternalNetwork } from '../../src/infrastructure/internal-network.js';
 import { resolveServiceRequirement, withInfrastructureScope } from '../../src/infrastructure/service-resolver.js';
 import { inspectExistingInfrastructure } from '../../src/infrastructure/existing-containers.js';
@@ -28,6 +30,7 @@ function spec(name = 'client', group: string | IDockerNetworkConfig | undefined 
   })!);
 }
 function fixture(expected = [spec()]) {
+  const image = { id: imageId, cmd: ['/bin/fixture'], entrypoint: null as string[] | null, user: '', cwd: '' };
   const owner = validateInternalNetwork(expected[0]!)!;
   const ids = [id, second];
   const members: Record<string, { Name: string; EndpointID: string }> = {};
@@ -39,8 +42,14 @@ function fixture(expected = [spec()]) {
     const ports = { '9100/tcp': [{ HostPort: String(config.ports[0]!.host), HostIp: '127.0.0.1' }] };
     const labels: Record<string, string> = { ...config.labels, ...owner.labels, 'omnitron.network-id': network,
       'omnitron.spec-hash': containerSpecHash(config), 'omnitron.spec-hash-schema': '2' };
-    return { Id, Name: '/' + config.name, Image: imageId, Config: { Image: config.image, Labels: labels, Env: ['VALUE=private-input'] },
-      HostConfig: { NetworkMode: network, PortBindings: structuredClone(ports) }, State: { Status: 'running', StartedAt: started, Running: true },
+    const Entrypoint = config.entrypoint ? config.entrypoint.slice(0, 1) : null;
+    const Cmd = config.entrypoint || config.command?.length ? [...(config.entrypoint?.slice(1) ?? []), ...(config.command ?? [])] : [...image.cmd];
+    const [Path, ...Args] = [...(Entrypoint ?? []), ...Cmd];
+    return { Id, Name: '/' + config.name, Image: imageId, Path, Args, ExecIDs: null,
+      Config: { Image: config.image, Labels: labels, Env: ['VALUE=private-input'], Cmd, Entrypoint, User: '', WorkingDir: '' },
+      HostConfig: { NetworkMode: network, PortBindings: structuredClone(ports), Privileged: false, PublishAllPorts: false,
+        CapAdd: null, Devices: [], DeviceRequests: null, ExtraHosts: [], VolumesFrom: [], SecurityOpt: null,
+        PidMode: '', UTSMode: '', IpcMode: 'private', UsernsMode: '' }, State: { Status: 'running', StartedAt: started, Running: true },
       NetworkSettings: { Networks: { [owner.name]: { NetworkID: network, EndpointID: '2'.repeat(64) } }, Ports: ports },
       Mounts: config.volumes.map(v => ({ Source: '/private-source', Type: 'volume', Name: v.source, Destination: v.target, RW: !v.readonly })) };
   });
@@ -52,6 +61,7 @@ function fixture(expected = [spec()]) {
     commands.push(args);
     const answer = (value: unknown) => ({ stdout: JSON.stringify(value) });
     if (args[0] === 'info') return answer(runtime.security);
+    if (args[0] === 'image' && args[1] === 'inspect') return answer(image);
     if (args[0] === 'network') {
       if (args[1] === 'create') {
         runtime.missing = false;
@@ -74,10 +84,15 @@ function fixture(expected = [spec()]) {
     if (args[1] === 'inspect') return answer(entries.filter(item => item.Id === args.at(-1) || item.Name === '/' + args.at(-1)));
     throw Error('Unexpected Docker request');
   });
-  return { bridge, entries, entry: entries[0]!, commands, runtime };
+  return { bridge, entries, entry: entries[0]!, commands, runtime, image };
 }
 
-beforeEach(() => { vi.resetAllMocks(); docker.probe.mockResolvedValue(undefined); });
+beforeEach(() => {
+  vi.resetAllMocks();
+  docker.probe.mockResolvedValue(undefined);
+  volumes.prepareInternalVolumes.mockResolvedValue({});
+  volumes.verifyInternalVolumes.mockResolvedValue(undefined);
+});
 
 describe('explicit rootless service groups', () => {
   it('confirms the published IPv4 loopback listener without issuing an RPC or sending credentials', async () => {
@@ -240,12 +255,11 @@ describe('explicit rootless service groups', () => {
   it('does not issue preservation evidence for a container on a changed bridge', async () => {
     const desired = spec(), { entry, bridge } = fixture();
     bridge.internal = false;
-    Object.assign(entry.Config, { Entrypoint: null, Cmd: null });
     Object.assign(entry.HostConfig, { RestartPolicy: { Name: desired.restart, MaximumRetryCount: 0 }, Memory: 0,
       MemoryReservation: 0, NanoCpus: 0, CpuPeriod: 0, CpuQuota: 0 });
     const review = () => inspectExistingInfrastructure([desired], {
       inventory: async () => ({ containers: [{ id, name: desired.name }] }),
-      inspect: async () => [entry], image: async () => ({ Id: imageId, Config: {} }),
+      inspect: async () => [entry], image: async () => ({ Id: imageId, Config: { Cmd: ['/bin/fixture'] } }),
     });
     const result = await review();
     expect(result.review.digest).toBeNull();
@@ -254,5 +268,122 @@ describe('explicit rootless service groups', () => {
     expect(result.review.checks.at(-1)?.message).toMatch(/internal network verification/);
     bridge.internal = true;
     expect((await review()).state.ready).toBe(true);
+  });
+});
+
+describe('native internal process proof', () => {
+  it('requires the issued volume receipt and the no-copy mount before starting an internal service', async () => {
+    const desired = spec();
+    desired.volumes = [{ source: 'data', target: '/data', readonly: true }];
+    const { commands, bridge } = fixture([desired]);
+    delete bridge.members[id];
+    const stamp = { 'omnitron.internal-volumes': second };
+    volumes.prepareInternalVolumes.mockResolvedValue(stamp);
+    await createContainer(desired, { pull: 'never', internalVolumeReceipt: second });
+    expect(volumes.prepareInternalVolumes).toHaveBeenCalledWith(desired, second, expect.any(Function));
+    const create = commands.find(args => args[1] === 'create')!;
+    expect(create).not.toContain('-v');
+    expect(create[create.indexOf('--mount') + 1]).toBe('type=volume,src=data,dst=/data,volume-nocopy,readonly');
+    expect(volumes.verifyInternalVolumes.mock.calls.map(([, , phase, retained]) => [phase, retained])).toEqual([
+      ['created', second], ['running', undefined],
+    ]);
+    expect(volumes.verifyInternalVolumes.mock.calls[0]![1]).toMatchObject({
+      labels: stamp, mounts: [{ source: '/private-source', name: 'data', target: '/data', readOnly: true }],
+    });
+    await inspectInternalGroup([desired]);
+    expect(volumes.verifyInternalVolumes).toHaveBeenCalledTimes(4);
+    volumes.verifyInternalVolumes.mockRejectedValueOnce(Error('missing allocation'));
+    await expect(inspectInternalGroup([desired])).rejects.toThrow(/missing allocation/);
+  });
+
+  it.each(['created', 'exited', 'running'])('rechecks the original %s ID before a managed start or restart', async status => {
+    const desired = spec();
+    const { entry } = fixture([desired]);
+    entry.State.Status = status;
+    const original = await getContainerState(desired.name, { fullId: true });
+    await expect(verifyInternalLaunch(desired, original!)).resolves.toBeUndefined();
+    entry.Args = ['different'];
+    await expect(verifyInternalLaunch(desired, original!)).rejects.toThrow(/process/);
+    entry.State.StartedAt = '2027-01-01T01:00:00Z';
+    await expect(verifyInternalLaunch(desired, original!)).rejects.toThrow(/allocation changed/);
+  });
+
+  it('checks the default entrypoint against the exact image with an explicit command on both reads', async () => {
+    const desired = spec();
+    desired.command = ['--private-command', 'private-input'];
+    const { entry, image, commands } = fixture([desired]);
+    image.entrypoint = ['/bin/entry', '--service'];
+    entry.Config.Entrypoint = [...image.entrypoint];
+    entry.Path = '/bin/entry';
+    entry.Args = ['--service', ...desired.command];
+    const pins = pinInternalGroup([desired]);
+    const observation = await inspectPinnedInternalGroup(pins);
+    expect(commands.filter(args => args[0] === 'image').map(args => args.at(-1))).toEqual([desired.image, desired.image]);
+    expect(commands.every(args => args[1] !== 'exec')).toBe(true);
+    expect(JSON.stringify({ observation, pins, commands })).not.toMatch(/private-input|private-command|\/bin\/entry/);
+    entry.Config.Entrypoint = ['/bin/other'];
+    entry.Path = '/bin/other';
+    entry.Args = [...desired.command];
+    await expect(inspectPinnedInternalGroup(pins)).rejects.toThrow(/process/);
+  });
+
+  it('keeps argument boundaries, clears image CMD on an explicit entrypoint and never exposes observed arguments', async () => {
+    const desired = spec();
+    desired.entrypoint = ['/bin/new', '--one argument'];
+    desired.command = ['private-input', ''];
+    const { entry } = fixture([desired]);
+    const pins = pinInternalGroup([desired]);
+    await expect(inspectPinnedInternalGroup(pins)).resolves.toMatchObject({ group: 'simulation' });
+    entry.Config.Cmd = entry.Args = ['--one', 'argument', 'private-input', ''];
+    await expect(inspectPinnedInternalGroup(pins)).rejects.toThrow(/^Internal process, image or container privileges could not be verified$/);
+    const override = spec();
+    override.entrypoint = ['/bin/new'];
+    fixture([override]);
+    await expect(inspectInternalGroup([override])).resolves.toMatchObject({ group: 'simulation' });
+  });
+
+  it.each(['cmd', 'entry', 'path', 'args', 'image default', 'image identity', 'working directory', 'user',
+    'privileged', 'capability', 'host namespace', 'host network', 'device', 'docker socket', 'exec', 'malformed image'])(
+    'rejects a changed %s despite an unchanged image label and specification receipt', async mutation => {
+      const { entry, image } = fixture();
+      if (mutation === 'cmd') entry.Config.Cmd = [entry.Path = '/bin/other'];
+      if (mutation === 'entry') { entry.Config.Entrypoint = ['/bin/other']; entry.Config.Cmd = []; entry.Path = '/bin/other'; }
+      if (mutation === 'path') entry.Path = '/bin/changed';
+      if (mutation === 'args') entry.Args = ['private-argument'];
+      if (mutation === 'image default') image.cmd = ['/bin/other'];
+      if (mutation === 'image identity') image.id = 'sha256:' + 'e'.repeat(64);
+      if (mutation === 'working directory') entry.Config.WorkingDir = '/other';
+      if (mutation === 'user') entry.Config.User = '0';
+      if (mutation === 'privileged') entry.HostConfig.Privileged = true;
+      if (mutation === 'capability') Object.assign(entry.HostConfig, { CapAdd: ['SYS_ADMIN'] });
+      if (mutation === 'host namespace') entry.HostConfig.PidMode = 'host';
+      if (mutation === 'host network') entry.HostConfig.NetworkMode = 'host';
+      if (mutation === 'device') Object.assign(entry.HostConfig, { Devices: [{}] });
+      if (mutation === 'docker socket') entry.Mounts.push({ Type: 'bind', Source: '/run/docker.sock', Name: '', Destination: '/rpc', RW: true });
+      if (mutation === 'exec') Object.assign(entry, { ExecIDs: [id] });
+      if (mutation === 'malformed image') Object.assign(image, { cmd: 'private-input' });
+      await expect(inspectInternalGroup([spec()])).rejects.toThrow(/Internal/);
+      expect(docker.probe).not.toHaveBeenCalled();
+    });
+
+  it('detects process drift on the second read and refuses the first launch if a Created container was changed', async () => {
+    const { entry } = fixture();
+    docker.probe.mockImplementationOnce(() => { entry.Config.Cmd = [entry.Path = '/bin/substitute']; });
+    await expect(inspectInternalGroup([spec()])).rejects.toThrow(/process/);
+    const fresh = fixture();
+    delete fresh.bridge.members[id];
+    fresh.entry.Config.Cmd = [fresh.entry.Path = '/bin/substitute'];
+    await expect(createContainer(spec(), { pull: 'never' })).rejects.toThrow(/process/);
+    expect(fresh.commands.some(args => args[1] === 'start')).toBe(false);
+  });
+
+  it('does not copy errors containing command output across the reader boundary', async () => {
+    fixture();
+    const run = docker.execute.getMockImplementation()!;
+    docker.execute.mockImplementation(async ({ args, command }) => {
+      if (args[0] === 'image') throw Object.assign(Error('private-input'), { stdout: 'private-input' });
+      return run({ args, command });
+    });
+    await expect(inspectInternalGroup([spec()])).rejects.toThrow(/^Internal process, image or container privileges could not be verified$/);
   });
 });

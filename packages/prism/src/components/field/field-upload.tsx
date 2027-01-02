@@ -133,8 +133,13 @@ function useDropGuard(name: string, value: UploadValue, disabled = false, multip
 }
 
 /** RHF owns the selection. A native FileList can only be cleared as a whole. */
-function useUploadDropzone(name: string, value: UploadValue, options: DropzoneOptions) {
-  const { control } = useFormContext();
+function useUploadDropzone(
+  name: string,
+  value: UploadValue,
+  options: DropzoneOptions,
+  setRejections?: (files: FileRejection[]) => void
+) {
+  const { control, subscribe, formState } = useFormContext();
   const zone = useDropzone({
     ...options,
     onDropRejected(rejections, event) {
@@ -150,6 +155,25 @@ function useUploadDropzone(name: string, value: UploadValue, options: DropzoneOp
     },
   });
   const { inputRef, clearFiles } = zone;
+  useIsomorphicLayoutEffect(() => {
+    // A form reset may restore the same null while the picker is still reading.
+    // Bulk edits can also publish defaults, but keep the same form snapshots.
+    let defaults = formState.defaultValues;
+    let touched: typeof formState.touchedFields | undefined = formState.touchedFields;
+    return subscribe({
+      name,
+      exact: true,
+      formState: { defaultValues: true },
+      callback: ({ name: field, defaultValues, touchedFields }) => {
+        if (field !== undefined || (defaults === defaultValues && touched === touchedFields)) return;
+        defaults = defaultValues;
+        touched = touchedFields;
+        clearFiles();
+        setRejections?.([]);
+      },
+    });
+  }, [subscribe, formState, name, clearFiles, setRejections]);
+
   useIsomorphicLayoutEffect(() => {
     const selected = inputRef.current?.files;
     if (!selected?.length) return;
@@ -477,7 +501,7 @@ function FieldUploadInner({
     multiple,
     disabled,
     onDrop,
-  });
+  }, setRejections);
 
   const hasError = !!error;
   const hasFiles = files.length > 0;
@@ -515,6 +539,7 @@ function FieldUploadInner({
         <Box sx={{ mt: 1, textAlign: 'right' }}>
           <Typography
             component="button"
+            type="button"
             variant="caption"
             onClick={handleRemoveAll}
             sx={{

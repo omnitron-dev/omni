@@ -259,6 +259,97 @@ it.each([
   expect(live.size).toBe(0);
 });
 
+it.each([
+  { name: 'Box', Field: FieldUploadBox },
+  { name: 'Avatar', Field: FieldUploadAvatar },
+  { name: 'Upload', Field: FieldUpload },
+])('cancels an in-flight selection when reset restores the same empty value in $name', async ({ Field }) => {
+  const user = userEvent.setup();
+  const { result } = renderHook(() => useUpload(null));
+  const { complete, pending } = deferredFiles();
+  const file = image('same.png');
+  const accepted = vi.fn();
+  const read = vi.fn().mockReturnValueOnce(pending).mockResolvedValueOnce([file]);
+  const { container } = render(
+    <FormProvider {...result.current}>
+      <Field name="picture" getFilesFromEvent={read} onDropAccepted={accepted} />
+    </FormProvider>
+  );
+  const input = container.querySelector('input')!;
+  await user.upload(input, file);
+  expect(input.files).toHaveLength(1);
+  act(() => result.current.reset({ picture: null }));
+  await act(async () => complete([file]));
+  expect(result.current.getValues('picture')).toBeNull();
+  expect(input.files).toHaveLength(0);
+  expect(accepted).not.toHaveBeenCalled();
+  await user.upload(input, file);
+  expect(result.current.getValues('picture')).toBe(file);
+  expect(accepted).toHaveBeenCalledOnce();
+});
+
+it('forgets rejected files and messages on reset even when the controlled value never changed', async () => {
+  const { result } = renderHook(() => useUpload(null));
+  const { container, getByText, queryByText } = render(
+    <FormProvider {...result.current}>
+      <FieldUpload name="picture" maxSize={3} />
+    </FormProvider>
+  );
+  const user = userEvent.setup();
+  const file = image('rejected.png');
+  for (let i = 0; i < 2; i++) {
+    await user.upload(container.querySelector('input')!, file);
+    expect(getByText(file.name)).toBeInTheDocument();
+    act(() => result.current.reset());
+    expect(queryByText(file.name)).toBeNull();
+  }
+});
+
+it('removes all files without submitting the enclosing form', async () => {
+  const submit = vi.fn();
+  const remove = vi.fn();
+  const { result } = renderHook(() => useUpload(['existing.png']));
+  const { getByRole } = render(
+    <FormProvider {...result.current}>
+      <form onSubmit={result.current.handleSubmit(submit)}>
+        <FieldUpload name="picture" multiple onRemoveAll={remove} />
+      </form>
+    </FormProvider>
+  );
+  const button = getByRole('button', { name: 'Remove all' });
+  button.focus();
+  await userEvent.setup().keyboard('{Enter}');
+  expect(remove).toHaveBeenCalledOnce();
+  expect(result.current.getValues('picture')).toEqual([]);
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it('keeps a pending selection across ordinary edits, validation and submission', async () => {
+  const { result } = renderHook(() => useForm<{ picture: File | null; title: string }>({
+    defaultValues: { picture: null, title: '' },
+  }));
+  const { complete, pending } = deferredFiles();
+  const file = image('pending.png');
+  const view = () => <FormProvider {...result.current}>
+    <FieldUploadBox name="picture" getFilesFromEvent={() => pending} />
+  </FormProvider>;
+  const { container, rerender } = render(view());
+  const input = container.querySelector('input')!;
+  act(() => result.current.reset({ picture: null, title: '' }));
+  await userEvent.setup().upload(input, file);
+  rerender(view());
+  await act(async () => {
+    result.current.setValue('title', 'draft');
+    result.current.setValues({ title: 'draft2' });
+    result.current.setValue('picture', null);
+    await result.current.trigger('picture');
+    await result.current.handleSubmit(() => {})();
+    complete([file]);
+  });
+  expect(input.files?.[0]).toBe(file);
+  expect(result.current.getValues('picture')).toBe(file);
+});
+
 it('does not bring back a removed file after a delayed drop', async () => {
   const { live } = trackUrls();
   const { result } = renderHook(() => useUpload([image('old.png')]));

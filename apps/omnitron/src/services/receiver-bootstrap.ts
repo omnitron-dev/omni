@@ -15,6 +15,7 @@ interface IO {
   /** Collect extra evidence for an unresolved extension, never for admission. */
   observeVacancy?: boolean;
   step?(name: ReceiverStep): void;
+  shortfall?(role: 'Shared' | 'Staging' | 'Release', available: bigint, required: bigint, reserve: bigint): void;
   run(args: string[]): Promise<{ stdout: string; stderr: string; code: number }>;
   begin(): void;
   authorizeExtension?(): void;
@@ -155,17 +156,33 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
     const reply = await run('/usr/bin/stat', '-f', '-c', '%S:%b:%a', '--', ...paths);
     const rows = reply.split('\n');
     if (rows.pop() !== '' || rows.length !== paths.length) throw Error('Incomplete receiver capacity');
-    for (const [index, row] of rows.entries()) {
+    const readings = rows.map(row => {
       if (!/^[1-9]\d{0,15}:[1-9]\d{0,19}:\d{1,20}$/.test(row)) throw Error('Invalid receiver capacity');
       const [block, count, free] = row.split(':').map(BigInt) as [bigint, bigint, bigint];
       if (free > count) throw Error('Inconsistent receiver capacity');
+      return { block, count, free };
+    });
+    // A shared device is sampled twice. Report only after validating both
+    // readings and use the lower available count if concurrent writes occurred.
+    const first = readings[0]!;
+    const second = readings[1];
+    if (shared && second) {
+      if (first.block !== second.block || first.count !== second.count) throw Error('Inconsistent receiver volume');
+      if (second.free < first.free) first.free = second.free;
+      readings.pop();
+    }
+    for (const [index, { block, count, free }] of readings.entries()) {
       const reserve = BigInt(runtimeReserveBytes(Number(block * count)));
       // Allow a block for every rounded-up entry, the root and manifest.
       // The separately pinned verifier is bounded to one MiB on import.
       const copy = BigInt(tree.bytes) + (BigInt(tree.entries) + 2n) * block;
       const scratch = staging && (shared || index === 0) ? BigInt(entry.bytes) + 1048576n + 3n * block + copy : 0n;
       const permanent = shared || index === 1 ? copy : 0n;
-      if (free * block < reserve + permanent + scratch) throw Error('Insufficient receiver capacity');
+      const required = reserve + permanent + scratch;
+      if (free * block < required) {
+        io.shortfall?.(shared ? 'Shared' : index === 0 ? 'Staging' : 'Release', free * block, required, reserve);
+        throw Error('Insufficient receiver capacity');
+      }
     }
     return devices;
   };

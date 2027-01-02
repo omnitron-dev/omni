@@ -173,6 +173,7 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
   let outcome: 'refused' | 'vacant' | undefined;
   let observation: ReceiverVacancyObservation | undefined;
   let step: ReceiverStep | 'installation record' | 'node lease' | 'final confirmation' = 'installation record';
+  let capacityDetail = '';
   try {
     const install = { ...q, operation: 'install' as const };
     const negative = bytes({ request: install, reply: RuntimeCopyRefused.reply(descriptor.entry.artifact) });
@@ -190,6 +191,10 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
         observeVacancy,
         supportsRetention() { supportsRetention = true; },
         step: name => { step = name; },
+        shortfall(role, available, required, reserve) {
+          capacityDetail = ` ${role} volume needs ${required - available} more bytes` +
+            ` (${available} available, ${required} required including ${reserve} reserved).`;
+        },
         run: async args => {
           await confirm();
           const reply = await deployer.readReceiverOutput(target, args.map(shellEscape).join(' '), 300_000);
@@ -298,7 +303,7 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
       throw Error('Release slot vacant. Original installation outcome unknown. Do not repeat install.');
     const failure = q.operation === 'install' ? 'Installation unconfirmed. Inspect the original ID. Do not repeat install.'
       : 'No verified passive receiver observation.';
-    throw Error(`${failure} Failed at ${step}.`);
+    throw Error(`${failure} Failed at ${step}.${capacityDetail}`);
   }
 }
 

@@ -486,6 +486,15 @@ a fresh operator before delivering another receiver. The original chain
 can only be used to inspect a matching installation attempt or verify
 the bound predecessor of a replacement.
 
+A capacity failure on a passive receiver identifies the staging volume,
+release volume or shared volume and reports the shortage in bytes. The required
+total already includes the reserve. On one device, the controller uses the
+lower available reading and budgets both copies together. Before installation
+it measures again, when the archive and extracted source already occupy space.
+A missing or inconsistent reading gives the step name only. Check the original
+request ID after an interrupted installation. A capacity figure alone cannot
+establish its outcome.
+
 Qualify every passive receiver against the complete [receiver chain](receiver-builds.json).
 Use its third build (`224bc780`, Node 24.10.0) as the previous release for
 the receiver's native handoff. Run the isolated system transition at the

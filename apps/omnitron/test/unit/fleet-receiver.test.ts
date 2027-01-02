@@ -332,6 +332,37 @@ it('requires space on the existing release mount independently of staging', asyn
   expect(f.uploads).toEqual([]);
 });
 
+it('reports the exact remaining deficit on a shared receiver volume before any write', async () => {
+  const f = await extension();
+  f.alter.mockImplementation((cmd, out) => cmd.includes('%S:%b:%a') ?
+    '4096:520000000:2099418\n4096:520000000:2099417\n' : out);
+  await expect(f.send('review')).rejects.toThrow(
+    'Shared volume needs 512 more bytes (8599212032 available, 8599212544 required including 8589934592 reserved).');
+  expect(f.uploads).toEqual([]);
+  expect(fs.existsSync(path.join(f.dir, 'attempt.json'))).toBe(false);
+});
+
+it.each([
+  ['Staging', '4096:520000000:2097152\n4096:520000000:4000000\n', 5169664],
+  ['Release', '4096:520000000:4000000\n4096:520000000:2097152\n', 4108288],
+] as const)('reports only the %s shortfall on split volumes', async (role, rows, deficit) => {
+  const f = await extension();
+  f.alter.mockImplementation((cmd, out) => {
+    if (cmd.includes("'%d'")) return '44\n45\n';
+    return cmd.includes('%S:%b:%a') ? rows : out;
+  });
+  await expect(f.send('review')).rejects.toThrow(`${role} volume needs ${deficit} more bytes`);
+  expect(f.uploads).toEqual([]);
+});
+
+it.each(['untrusted path', '4096:123:124', '4096:520000001:4000000', '2048:520000000:4000000'])(
+  'withholds the entire deficit if the second reading is malformed or inconsistent (%s)', async row => {
+    const f = await extension();
+    f.alter.mockImplementation((cmd, out) => cmd.includes('%S:%b:%a') ? `4096:520000000:1\n${row}\n` : out);
+    await expect(f.send('review')).rejects.toThrow(/^No verified passive receiver observation\. Failed at available space\.$/);
+    expect(f.uploads).toEqual([]);
+  });
+
 it('charges the archive and source only to staging when the release tree has its own volume', async () => {
   const f = await extension();
   f.alter.mockImplementation((cmd, out) => {
@@ -363,7 +394,8 @@ it('checks the final copy budget after transport and before recording an install
   const { review } = await f.send('review');
   f.alter.mockImplementation((cmd, out) => cmd.includes('%S:%b:%a') && f.uploads.length > 0 ?
     '4096:520000000:4000000\n4096:520000000:2097152\n' : out);
-  await expect(f.send('install', review)).rejects.toThrow('Failed at installation space');
+  await expect(f.send('install', review)).rejects.toThrow(
+    'Do not repeat install. Failed at installation space. Shared volume needs 4108288 more bytes');
   expect(f.uploads).toEqual(['binary', 'archive']);
   expect(f.steps.some(cmd => cmd.includes("'install'"))).toBe(false);
   expect(fs.existsSync(path.join(f.dir, 'install-requested.json'))).toBe(false);

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
+import { reviewRetainedRuntimes } from '../../src/daemon/runtime-update-review.js';
 import { inspectRuntimeArtifact, runtimeArtifactDigest, sealRuntimeArtifact, verifyRuntimeArtifact } from '../../src/shared/runtime-artifact.js';
 
 const roots: string[] = [];
@@ -22,6 +23,110 @@ async function sealed() {
   await fs.writeFile(path.join(root, 'RUNTIME.json'), JSON.stringify(manifest));
   return { root, sha256, manifest, entry: path.join(root, 'files/a') };
 }
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(ready => { resolve = ready; });
+  return { promise, resolve };
+}
+
+function duringRead(entry: string, hold?: Promise<void>) {
+  const started = gate();
+  const open = fs.open.bind(fs);
+  const reader = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+    const handle = await open(...args);
+    if (args[0] === entry) { started.resolve(); await hold; }
+    return handle;
+  });
+  return { reading: started.promise, reader };
+}
+
+it('overlaps rollback bytes with the live review and checks each distinct non-candidate exactly once', async () => {
+  const { root, entry, sha256 } = await sealed();
+  const second = await sealed();
+  await fs.unlink(path.join(second.root, 'RUNTIME.json'));
+  await fs.writeFile(second.entry, 'older');
+  const other = (await sealRuntimeArtifact(second.root, 1)).sha256;
+  const { reading, reader } = duringRead(entry);
+  const installed = vi.fn((id: string) => id === sha256 ? root : second.root);
+  const stat = vi.spyOn(fs, 'lstat');
+  const observed = [{ name: 'app' }];
+  const result = await reviewRetainedRuntimes([sha256, sha256, other, 'target'], 'target', installed, async () => {
+    await reading;
+    expect(stat.mock.calls.filter(([file]) => file === entry)).toHaveLength(1);
+    return observed;
+  }, () => {});
+  expect(result).toBe(observed);
+  expect(installed.mock.calls).toEqual([[sha256], [other]]);
+  expect(stat.mock.calls.filter(([file]) => file === entry)).toHaveLength(2);
+  for (const file of [entry, second.entry]) expect(reader.mock.calls.filter(([name]) => name === file)).toHaveLength(1);
+});
+
+it('checks a same-length rewrite after the first batch while the live review is still running', async () => {
+  const { root, entry } = await sealed();
+  await fs.unlink(path.join(root, 'RUNTIME.json'));
+  const fixed = new Date('2020-01-01T00:00:00Z');
+  await fs.utimes(entry, fixed, fixed);
+  for (let i = 10; i <= 30; i++) await fs.writeFile(path.join(root, 'files/z' + i), 'later');
+  const { sha256 } = await sealRuntimeArtifact(root, 1);
+  const { reading } = duringRead(path.join(root, 'files/z30'));
+  await expect(reviewRetainedRuntimes([sha256], 'target', () => root, async () => {
+    await reading;
+    await fs.writeFile(entry, 'wrong');
+    await fs.utimes(entry, fixed, fixed);
+  }, () => {})).rejects.toThrow('changed after verification: files/a');
+});
+
+it('still requires the live review when no separate runtime is retained', async () => {
+  const installed = vi.fn(() => { throw Error('unexpected rollback'); });
+  const review = vi.fn(async () => { throw Error('watch changed'); });
+  await expect(reviewRetainedRuntimes(['target', null, 'target'], 'target', installed, review, () => {}))
+    .rejects.toThrow('watch changed');
+  expect(installed).not.toHaveBeenCalled();
+  expect(review).toHaveBeenCalledTimes(1);
+});
+
+it('rejects replacing the installed name even if both targets have the same sealed content', async () => {
+  const prior = await sealed(), substitute = await sealed();
+  const link = prior.root + '-selected'; roots.push(link);
+  await fs.symlink(prior.root, link, 'dir');
+  const { reading } = duringRead(prior.entry);
+  await expect(reviewRetainedRuntimes([prior.sha256], 'target', () => link, async () => {
+    await reading;
+    await fs.unlink(link);
+    await fs.symlink(substitute.root, link, 'dir');
+  }, () => {})).rejects.toThrow('Rollback runtime path changed');
+});
+
+it('drains an in-flight rollback read on SDK refusal before returning the original error', async () => {
+  const { root, entry, sha256 } = await sealed();
+  const hold = gate(), failure = Error('SDK refused');
+  const { reading } = duringRead(entry, hold.promise);
+  let settled = false;
+  const result = reviewRetainedRuntimes([sha256], 'target', () => root, async () => {
+    await reading;
+    throw failure;
+  }, () => {}).finally(() => { settled = true; });
+  const refused = expect(result).rejects.toBe(failure);
+  try {
+    await reading;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(settled).toBe(false);
+  } finally { hold.resolve(); await refused; }
+});
+
+it('refuses a corrupt rollback and still waits for the live reviewer', async () => {
+  const { root, entry, sha256 } = await sealed();
+  await fs.writeFile(entry, 'wrong');
+  const { reading } = duringRead(entry);
+  let done = false;
+  await expect(reviewRetainedRuntimes([sha256], 'target', () => root, async () => {
+    await reading;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    done = true;
+  }, () => {})).rejects.toThrow('changed after sealing');
+  expect(done).toBe(true);
+});
 
 it('seals in one byte pass and requires independent verification before consumption', async () => {
   const { root, entry, manifest } = await sealed();

@@ -23,6 +23,7 @@ import { RuntimeObservationPending, RuntimeObservationConflict, RuntimeObservati
 import { CommandResultError, reviewTargetFailures } from '../shared/command-result.js';
 import { captureNativeEmptyRuntime } from './runtime-update-native.js';
 import { PROCESS_REVIEW_WAIT_MS, readRetiringRuntimeProcesses } from './runtime-update-processes.js';
+import { reviewRetainedRuntimes } from './runtime-update-review.js';
 import type { BackendControlService } from './backend-control.js';
 import type { BackendRpcService } from './backend.rpc-service.js';
 import type { ExecutionHostService } from './execution-host.js';
@@ -1093,18 +1094,22 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
           consumers.push(target);
         targets.push(target);
       }
+      let readConsumers: (() => Promise<void>) | undefined;
       if (consumers.length) {
         const { inspectRuntimeRegistrySdk, preflightRuntimeRegistrySdks, retainedStopId } = await import('../../bin/sdk.js');
         const reads = consumers.map(stack => ({ stack, registeredPath: stacks.projectRootFor(stack), stop: retainedStopId(stacks.stopFor(stack)) }));
         const owner = { instance: home, ownerId: before.ownerId, archiveScope };
         await preflightRuntimeRegistrySdks(reads, owner, reviewed?.stacks);
-        const proofs = await inspectRegistryGroup(reads, 'prepare', owner, inspectRuntimeRegistrySdk, progress);
-        for (const [i, proof] of proofs.entries()) if (proof) consumers[i]!.registrySdk = proof;
+        readConsumers = async () => {
+          const proofs = await inspectRegistryGroup(reads, 'prepare', owner, inspectRuntimeRegistrySdk, progress);
+          for (const [i, proof] of proofs.entries()) if (proof) consumers[i]!.registrySdk = proof;
+        };
       }
-      const watching = await watches(stacks.targets);
-      for (const id of new Set([before.backend, before.owner, before.guardian, web.artifact].filter((artifact): artifact is string => typeof artifact === 'string'))) {
-        if (id !== candidate.id) await verifyRuntimeArtifact(installed(id), id);
-      }
+      const watching = await reviewRetainedRuntimes([before.backend, before.owner, before.guardian, web.artifact],
+        candidate.id, installed, async () => {
+          await readConsumers?.();
+          return watches(stacks.targets);
+        }, progress);
       const finalStatus = await call<RuntimeUpdateStatusObservation>(['status']);
       assertLocalReview(finalStatus);
       if (targets.some(stack => stack.registrySdk)) {

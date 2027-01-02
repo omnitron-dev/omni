@@ -6,7 +6,8 @@ import { readOwnedServiceBytes } from '../commands/service-record.js';
 import type { FleetReceiverReceipt, StageFenceRecipient } from '../shared/dto/nodes.js';
 import { shellEscape } from '../shared/shell-escape.js';
 import { adminStageCommand, stageFenceRecipient } from './legacy-stage-fence.js';
-import { fleetTransitionTiming } from '../shared/fleet-transition-timing.js';
+import { archiveTiming, fleetTransitionTiming } from '../shared/fleet-transition-timing.js';
+import { receiverRetention, retentionPurpose } from '../shared/receiver-retention.js';
 import { recordDelivery, sha } from './fleet-delivery-inputs.js';
 import { loadReceiver, type ReceiverRequest } from './fleet-receiver-inputs.js';
 import { RuntimeCopyRefused } from '../shared/runtime-space.js';
@@ -111,6 +112,8 @@ export function checkReceiverReply(input: Input, reply: unknown) {
 }
 
 export async function deliverReceiver(request: ReceiverRequest, authority: Authority, deployer: Channel, home?: string) {
+  const started = performance.now();
+  let retention: 'prior-upload-retired' | 'prior-upload-unconfirmed' | 'prior-upload-deferred' | undefined;
   const input = await loadReceiver(request, home);
   const { q, b, descriptor, dir } = input;
   const result = receipt(input);
@@ -136,12 +139,21 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
     const negative = bytes({ request: install, reply: RuntimeCopyRefused.reply(descriptor.entry.artifact) });
     if (q.operation === 'inspect') checkAttempt(dir, install, !!b.previous);
     step = 'node lease';
+    const previous = input.previous;
+    const retire = q.operation === 'install' && previous && present(previous.dir, 'verified.json')
+      ? receiverRetention.parse({ inboxId: b.inboxId, review: result.review, artifact: result.receiverArtifact,
+        sshFingerprint: b.sshFingerprint, prior: { inboxId: previous.inboxId, review: previous.review,
+          artifact: previous.artifact, archive: previous.descriptor.entry.archive, bytes: previous.descriptor.entry.bytes,
+          verifier: previous.descriptor.verifier.sha256, manifest: previous.descriptor.manifestSha256 } }) : undefined;
+    const purpose = retire ? retentionPurpose(retire) : 'passive receiver ' + b.inboxId;
     await confirm();
-    const inspected = await deployer.underLease(target, 'passive receiver ' + b.inboxId, async () => {
+    const inspected = await deployer.underLease(target, purpose, async () => {
+      let supportsRetention = false;
       const observeVacancy = q.operation === 'inspect' && !!input.previous &&
         !present(dir, refusal) && !present(dir, 'verified.json');
       const vacant = await bootstrapReceiver(q.operation, b.inboxId, descriptor, {
         observeVacancy,
+        supportsRetention() { supportsRetention = true; },
         step: name => { step = name; },
         run: async args => {
           await confirm();
@@ -198,6 +210,30 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
         return 'refused' as const;
       }
       if (q.operation !== 'review') verifyInstallation(dir, install, result, true);
+      // Only this ordinary, positively acknowledged install can retire the
+      // earlier upload. An inspection never resumes cleanup after a lost reply.
+      if (retire && supportsRetention) {
+        // Optional work cannot borrow the delivery's final confirmation
+        // budget. Reserve the guard's 45 s, lease checks, release and audit.
+        const deadline = started + archiveTiming('receiver', descriptor.entry.bytes).rpc;
+        const hasTime = () => deadline - performance.now() > fleetTransitionTiming.inspection + 180_000;
+        retention = 'prior-upload-deferred';
+        if (!hasTime()) return undefined;
+        try {
+          await confirm();
+          await deployer.confirmLease(target, 'confirm the successor receiver installation');
+          verifyPrevious(input);
+          verifyInstallation(dir, install, result);
+          if (!present(previous!.dir, 'verified.json')) throw Error('Missing ordinary prior installation');
+          if (!hasTime()) return undefined;
+          const payload = bytes(retire).toString('base64url');
+          const command = adminStageCommand(retire.artifact, 'receiver-retention --request ' + payload);
+          const reply = await deployer.readReceiverOutput(target, command, fleetTransitionTiming.inspection);
+          const retired = reply.code === 0 && !reply.stderr && isDeepStrictEqual(JSON.parse(reply.stdout),
+            { ok: true, data: { retired: retire.prior.inboxId, retained: retire.prior.artifact } });
+          retention = retired ? 'prior-upload-retired' : 'prior-upload-unconfirmed';
+        } catch { retention = 'prior-upload-unconfirmed'; }
+      }
       return undefined;
     }, undefined, confirm);
     await confirm();
@@ -206,6 +242,10 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
       throw Error('No passive installation');
     }
     await authority.audit(q, result.phase);
+    if (retention) {
+      try { await authority.audit(q, retention); }
+      catch { /* The required installation audit and receipt already succeeded. */ }
+    }
     return result;
   } catch {
     if (outcome === 'vacant' && observation) await authority.audit(q, 'unconfirmed', observation);

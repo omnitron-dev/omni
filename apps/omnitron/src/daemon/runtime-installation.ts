@@ -205,6 +205,14 @@ export class RuntimeInstallation {
     return RuntimeInstallation.open(home, { readOnly: true });
   }
 
+  /** Completion inspections require the original unpacked input indefinitely,
+   * even after publication. Never reclaim one on controller evidence alone. */
+  assertOrdinaryReceiver(id: string): void {
+    if (!this.inspection || this.settledSelection({ allowEmpty: true }) ||
+        this.inspection.prepare('SELECT 1 FROM state_kv WHERE key = ?').get('runtime.receiver-completion:' + id))
+      throw Error('Unsettled receiver or retained completion source');
+  }
+
   /** Retire an ordinary dead installer by exact review. Fleet fences and activations have their own recovery protocols. */
   recoverAbandonedInstallation(review?: string) {
     if (review !== undefined && (!HASH.test(review) || this.inspection)) throw Error('A writable registry and full installation review are required');

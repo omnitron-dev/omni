@@ -80,7 +80,9 @@ export async function backendInstallCommand(directory: string): Promise<void> {
     installation = await RuntimeInstallation.open();
     if (!installation) throw new Error('Cannot open runtime installation');
     const artifact = await installation.exclusive(() => installation!.install(path.resolve(directory)));
-    if (!emitJson({ id: artifact.runtimeHash, directory: artifact.runtimeRoot, build: artifact.build, selected: false })) {
+    const receiver = installation.home === '/root/.omnitron-maintenance' && process.getuid?.() === 0;
+    if (!emitJson({ id: artifact.runtimeHash, directory: artifact.runtimeRoot, build: artifact.build, selected: false,
+      ...(receiver && { receiverRetentionProtocol: 1 }) })) {
       emitInfo(`Installed ${artifact.build.commit}: ${artifact.runtimeHash}`);
       emitInfo('Running applications and the startup selection are unchanged.');
     }

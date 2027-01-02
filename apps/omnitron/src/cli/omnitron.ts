@@ -404,6 +404,15 @@ service.command('recover-stage-fence <action>')
     if (!emitJson(receipt)) emitInfo('Legacy passive stage ' + receipt.recordId + ': ' + receipt.state);
   });
 
+service.command('receiver-retention').allowExcessArguments(false)
+  .description('Retire only the prior passive upload under its successor installation lease')
+  .requiredOption('--request <base64url>')
+  .structuredAction(async (options: { request: string }) => {
+    const { retireReceiverUpload } = await import('../commands/receiver-retention.js');
+    const { emitJson, emitInfo } = await import('../commands/output.js');
+    if (!emitJson(await retireReceiverUpload(options.request))) emitInfo('Prior receiver upload retired');
+  });
+
 service.command('receiver-completion').allowExcessArguments(false)
   .description('Handle a guarded passive receiver completion from an independent installation')
   .requiredOption('--request <base64url>', 'Canonical Fleet request under the matching deployment lease')

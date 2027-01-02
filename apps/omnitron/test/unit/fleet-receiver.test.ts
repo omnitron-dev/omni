@@ -46,7 +46,8 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
   const q: ReceiverRequest = { operation: 'review', inboxId, manifest: sha(build + 'binding') };
   const input = { b, descriptor, dir, binary: 'binary', archive: 'archive', q } as Awaited<ReturnType<typeof loadReceiver>>;
   vi.mocked(loadReceiver).mockImplementation(async request => ({ ...input, q: request }));
-  const authority = { resolve: vi.fn(async () => target), confirm: vi.fn(async () => pin), audit: vi.fn(async () => {}) };
+  const authority = { resolve: vi.fn(async () => target), confirm: vi.fn(async () => pin),
+    audit: vi.fn(async (_request: unknown, _phase: string) => {}) };
   const steps: string[] = [];
   const home = '/root/.omnitron-maintenance';
   const installed = home + '/runtime/releases/' + entry.artifact;
@@ -706,4 +707,54 @@ it('requires both trees after a lost reply, then records one exact acceptance us
   expect(fs.readFileSync(file, 'utf8')).toBe('{}');
   expect(f.steps.some(s => s.includes("'install'") || s.includes('/mkdir') || s.includes('/chmod'))).toBe(false);
   expect(f.uploads).toHaveLength(2);
+});
+
+it.each(['success', 'lost', 'lost-audit', 'slow', 'old', 'refusal', 'drift'])('retires the prior upload only on affirmative install (%s)', async mode => {
+  const f = await extension();
+  const { review } = await f.send('review');
+  const calls: string[] = [];
+  f.authority.audit.mockClear();
+  if (mode === 'lost-audit') f.authority.audit.mockImplementation(async (_q, phase) => {
+    if (phase === 'prior-upload-unconfirmed') throw Error('unavailable retention audit');
+  });
+  const clock = mode === 'slow' ? vi.spyOn(performance, 'now').mockReturnValue(0) : undefined;
+  const original = f.channel.readReceiverOutput;
+  f.channel.readReceiverOutput = async (target, cmd, timeout) => {
+    if (cmd.includes(' service receiver-retention --request ')) {
+      calls.push(cmd);
+      expect(fs.existsSync(path.join(f.dir, 'verified.json'))).toBe(true);
+      if (mode.startsWith('lost')) throw Error('disconnect');
+      return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, data: {
+        retired: f.pin.inboxId, retained: f.pin.artifact,
+      } }) };
+    }
+    const result = await original(target, cmd, timeout);
+    if (cmd.includes("'install'") && mode !== 'old') {
+      const reply = JSON.parse(result.stdout);
+      clock?.mockReturnValue(29 * 60_000);
+      reply.data.receiverRetentionProtocol = 1;
+      if (mode === 'refusal') reply.data.selected = true;
+      result.stdout = JSON.stringify(reply);
+    }
+    if (mode === 'drift' && cmd.includes("'installation'") && cmd.includes(f.pin.artifact) && f.install.mock.calls.length)
+      result.stdout = '{}';
+    return result;
+  };
+  if (mode === 'refusal' || mode === 'drift') {
+    await expect(f.send('install', review)).rejects.toThrow('unconfirmed');
+  } else {
+    await expect(f.send('install', review)).resolves.toMatchObject({ phase: 'installed' });
+    clock?.mockRestore();
+    expect(f.authority.audit.mock.calls.map(([, phase]) => phase)).toEqual(['requested', 'installed',
+      ...(mode === 'old' ? [] : [mode === 'slow' ? 'prior-upload-deferred'
+        : mode.startsWith('lost') ? 'prior-upload-unconfirmed' : 'prior-upload-retired'])]);
+    await expect(f.send('inspect', review)).resolves.toMatchObject({ phase: 'installed' });
+  }
+  expect(f.install).toHaveBeenCalledOnce();
+  expect(calls).toHaveLength(['success', 'lost', 'lost-audit'].includes(mode) ? 1 : 0);
+  if (calls.length) {
+    const q = JSON.parse(Buffer.from(calls[0]!.split('--request ')[1]!, 'base64url').toString());
+    expect(q).toMatchObject({ inboxId: f.b.inboxId, review, artifact: f.input.descriptor.entry.artifact,
+      prior: { inboxId: f.pin.inboxId, review: f.pin.review, artifact: f.pin.artifact } });
+  }
 });

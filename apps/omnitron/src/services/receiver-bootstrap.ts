@@ -18,6 +18,7 @@ interface IO {
   run(args: string[]): Promise<{ stdout: string; stderr: string; code: number }>;
   begin(): void;
   authorizeExtension?(): void;
+  supportsRetention?(): void;
   refusedBeforeCopy?(): void;
   upload(file: 'archive' | 'binary', path: string): Promise<void>;
 }
@@ -216,6 +217,7 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
     const result = await cli(source, 'backend', 'install', source);
     if (result.id !== entry.artifact || result.directory !== installed || result.selected !== false)
       throw Error('No matching passive installation receipt');
+    if (previous && result.receiverRetentionProtocol === 1) io.supportsRetention?.();
   }
 
   // Inspection must work after loss of the install reply. Never unpack,

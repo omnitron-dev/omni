@@ -611,7 +611,7 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
           details: { phase, manifest: q.manifest, hostReview: q.hostReview, revision: q.revision,
             operatorInbox: q.operatorInbox, sealReview: q.sealReview ?? null },
         }, true);
-        const failed = phase === 'unconfirmed' ||
+        const failed = phase === 'unconfirmed' || phase === 'prior-upload-unconfirmed' ||
           ('recipientReview' in q && phase !== 'requested' && !fleetTransitionSucceeded(q.operation, phase));
         return audit.record({
           action: 'node.' + resourceType + '.' + q.operation, resourceType, resourceId: 'commandId' in q ? q.commandId : q.inboxId,

@@ -279,7 +279,9 @@ export function DurationPicker({ value, onChange, onValidityChange, size = 'smal
               htmlInput: { min: 1, max: MAX_AMOUNT, step: 1, style: { textAlign: 'center' },
                 'aria-label': labels?.amount ?? 'Amount', 'aria-describedby': invalid ? errorId : undefined },
             }}
-            sx={{ width: '6.5rem', maxWidth: '100%' }}
+            // Share a narrow row at 200% text while leaving room for four
+            // digits and the stepper. Longer unit names can still wrap below.
+            sx={{ width: 'min(6.5rem, max(4.25rem, 43%))', maxWidth: '100%' }}
           />
           <Select<TimeUnit>
             value={draft.unit}
@@ -287,7 +289,12 @@ export function DurationPicker({ value, onChange, onValidityChange, size = 'smal
             inputProps={{ 'aria-label': labels?.unit ?? 'Time unit' }}
             disabled={disabled}
             size={size}
-            sx={{ minWidth: 'min(100%, 6.25rem)', maxWidth: '100%' }}
+            sx={{
+              minWidth: 'min(100%, 6.25rem, max(4.5rem, 50%))',
+              maxWidth: '100%',
+              // Preserve the whole localized unit and the separate arrow gutter.
+              '&& .MuiSelect-select': { whiteSpace: 'normal', overflowWrap: 'anywhere' },
+            }}
           >
             <MenuItem value="hours">{labels?.hours ?? 'hours'}</MenuItem>
             <MenuItem value="days">{labels?.days ?? 'days'}</MenuItem>

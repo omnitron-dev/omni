@@ -1,5 +1,5 @@
 import fs from 'node:fs/promises';
-import { constants, statSync, type BigIntStats } from 'node:fs';
+import { constants, lstatSync, statSync, type BigIntStats } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
@@ -72,6 +72,7 @@ export interface CertifiedSourceDecision {
   checkpoint: string;
 }
 const HASH = /^[a-f0-9]{64}$/;
+const installerToken = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 async function requireInstallationSpace(directory: string, copy?: { artifact: string; estimate(blockSize: bigint): bigint }) {
   const { bsize, blocks, bavail } = await fs.statfs(directory, { bigint: true });
@@ -232,7 +233,7 @@ export class RuntimeInstallation {
       if (!row) throw Error('No installation lease is present for this review');
       const lease: InstallationLease = JSON.parse(row.value);
       if (!lease || Object.keys(lease).sort().join(',') !== 'acquiredAt,pid,token' || !Number.isSafeInteger(lease.pid) || lease.pid < 1 ||
-          typeof lease.token !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(lease.token) ||
+          typeof lease.token !== 'string' || !installerToken.test(lease.token) ||
           typeof lease.acquiredAt !== 'string' || !Number.isFinite(Date.parse(lease.acquiredAt))) throw Error('Expected an ordinary installation lease');
       if (readProcessLifetime(lease.pid).state !== 'dead') throw Error('The installation holder is still live or unverifiable');
       const selection = this.selection();
@@ -251,6 +252,54 @@ export class RuntimeInstallation {
       return { state: 'retired' as const, review, evidence, retiredAt };
     });
     return review ? reconcile.immediate() : reconcile.deferred();
+  }
+
+  /** A receipt proves retirement of one ordinary installer, never of a
+   * published release. Derive its private staging name only from that row. */
+  interruptedCopy(expected: RuntimeSelection) {
+    if (this.activation() || !isDeepStrictEqual(this.selection(), expected) || this.read('runtime.lease'))
+      throw Error('Unsettled runtime during duplicate inspection');
+    const db = this.inspection ?? this.store.initSync();
+    const prefix = 'runtime.interrupted-installation:';
+    const keys = db.prepare('SELECT key FROM state_kv WHERE key GLOB ? ORDER BY key LIMIT 64')
+      .all(prefix + '*') as Array<{ key: string }>;
+    for (const { key } of keys) {
+      const review = key.slice(prefix.length);
+      const prior = this.read<{ evidence: AbandonedInstallation; raw: string; updatedAt: string; retiredAt: string }>(key);
+      if (!prior || !HASH.test(review) || sha256(JSON.stringify(prior.evidence)) !== review ||
+          sha256(JSON.stringify([prior.raw, prior.updatedAt])) !== prior.evidence.leaseSha256)
+        throw Error('Invalid prior installer receipt');
+      const lease: InstallationLease = JSON.parse(prior.raw);
+      const e = prior.evidence;
+      const retired = Date.parse(prior.retiredAt);
+      if (!lease || Object.keys(lease).sort().join(',') !== 'acquiredAt,pid,token' ||
+          typeof lease.token !== 'string' || !installerToken.test(lease.token) ||
+          !Number.isSafeInteger(lease.pid) || lease.pid < 1 || lease.pid !== e.pid ||
+          lease.acquiredAt !== e.acquiredAt || !(Date.parse(e.acquiredAt) <= retired) ||
+          e.protocol !== 1 || e.uid !== process.getuid?.() || e.instanceSha256 !== sha256(this.home))
+        throw Error('Unconfirmed prior installer identity');
+      if (e.selection.current !== expected.previous || e.selection.revision + 1 !== expected.revision ||
+          !(retired < Date.parse(expected.selectedAt))) continue;
+      const directory = path.join(this.releases, '.install-' + lease.token);
+      const stat = lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+      if (!stat) continue;
+      const database = statSync(path.join(this.directory, 'state.db'), { bigint: true });
+      if (!stat.isDirectory() || e.database !== database.dev + ':' + database.ino || e.bootId !== readHostBootIdentity() ||
+          readProcessLifetime(e.pid).state !== 'dead' || stat.ctimeNs < BigInt(Date.parse(e.acquiredAt)) * 1_000_000n)
+        throw Error('Changed prior installation identity');
+      return { review, directory, retired };
+    }
+    return null;
+  }
+
+  /** Fence a short synchronous batch against lease acquisition and selection.
+   * Never replace a dead lease or leave a new durable one if cleanup dies. */
+  withInterruptedCopy(expected: RuntimeSelection, review: string, remove: () => void): void {
+    this.store.initSync().transaction(() => {
+      if (!HASH.test(review) || this.interruptedCopy(expected)?.review !== review)
+        throw Error('Different interrupted installer');
+      remove();
+    }).immediate();
   }
 
   private read<T extends object>(key: string): T | null {

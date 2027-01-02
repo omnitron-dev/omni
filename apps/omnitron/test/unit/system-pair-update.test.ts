@@ -811,9 +811,19 @@ it('applies, re-observes and explicitly returns a user release through the cold 
   // Dispatch and its journal are checked in the native fixture. The boundary
   // here requires real on-disk cold phases and both retained launch sets.
   let saved: UserLifecycleResult;
+  const retained: unknown[] = [];
+  vi.doMock('../../src/commands/user-installation-retention.js', () => ({
+    retireInterruptedCopy: async (instance: string, current: string, previous: string, revision: number,
+      confirm: (fresh: boolean) => Promise<void>) => {
+      await confirm(false);
+      retained.push([instance, current, previous, revision, (await host.receipt())?.phase]);
+      throw Error('Duplicate unavailable');
+    },
+  }));
   vi.doMock('../../src/commands/user-pair-journal.js', () => ({
     userLifecycleJournal: (lease: UserLifecycleLease) =>
-      ({ intent: lease.current(), request, check: () => lease.signal.throwIfAborted(), terminal: () => saved }),
+      ({ intent: lease.current(), request, check: () => lease.signal.throwIfAborted(), terminal: () => saved,
+        locked: (work: () => Promise<void>) => work() }),
   }));
   vi.doMock('../../src/commands/user-pair-lifecycle.js', () => ({
     readUserPairLifecycle: async () => saved,
@@ -858,8 +868,10 @@ it('applies, re-observes and explicitly returns a user release through the cold 
     const foreign = { signal, current: () => ({ ...issue, coldReview: sha('2') }) };
     await expect(runUserPairUpdate(foreign, request)).rejects.toThrow(/prepared/);
     expect(host.trace).toEqual([]);
+    expect(retained).toEqual([]);
     const applied = await runUserPairUpdate(forward, request);
     expect(applied.generation.ownerId).toBe('target');
+    expect(retained).toEqual([[home, target, request.owner, request.revision, 'accepted']]);
     expect(await readUserPairUpdate(forward, request)).toEqual(applied);
     expect(await runUserPairUpdate(forward, request)).toEqual(applied);
     const app = host.registry.targets[0]!.apps[0]!;
@@ -874,8 +886,10 @@ it('applies, re-observes and explicitly returns a user release through the cold 
     expect(await readUserPairUpdate(restore, request)).toEqual(restored);
     await expect(readUserPairUpdate(forward, request)).rejects.toThrow();
     expect(host.trace).toEqual(['stop incumbent', 'start target c/c', 'stop target', 'start previous a/c']);
+    expect(retained).toHaveLength(1);
   } finally {
     targetCheck.mockRestore();
+    vi.doUnmock('../../src/commands/user-installation-retention.js');
     vi.doUnmock('../../src/config/defaults.js');
     vi.doUnmock('../../src/commands/runtime-update.js');
     vi.doUnmock('../../src/commands/user-pair-receiver.js');

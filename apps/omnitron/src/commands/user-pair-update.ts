@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
+import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { OMNITRON_HOME } from '../config/defaults.js';
 import { RuntimeObservationUnconfirmed } from '../daemon/runtime-observation.js';
 import { readPreparedRuntimeUpdate, readRuntimeUpdateReceipt, runRuntimeUpdate, runtimeUpdatePlanDigest } from '../daemon/runtime-update.js';
@@ -13,7 +14,8 @@ import { callRuntime } from './runtime-update.js';
 import type { ResidentPairRequest } from './service-resident-pair.js';
 import { userLifecycleJournal, type UserLifecycleLease, type UserLifecycleResult } from './user-pair-journal.js';
 import { prepareUserPairLifecycle, readUserPairLifecycle } from './user-pair-lifecycle.js';
-import type { UserPairGeneration } from './user-pair-native.js';
+import { captureUserPair, type UserPairGeneration } from './user-pair-native.js';
+import { retireInterruptedCopy } from './user-installation-retention.js';
 import { prepareUserPairReceiver, type UserPairLease } from './user-pair-receiver.js';
 
 type Stops = SystemPairUpdateOptions['stackReviews'];
@@ -207,5 +209,26 @@ export async function runUserPairUpdate(lease: UserLifecycleLease, input: Reside
   if (!('phase' in result) || result.phase !== phase || !result.acceptance || result.digest !== intent.coldReview ||
       !same(result.plan, source.plan) || result.acceptance.ownerId !== j.terminal().generation.ownerId)
     throw Error('No confirmed acceptance of the reviewed cold user command');
+  // Only on the original forward dispatch, after durable host acceptance.
+  // A skipped or interrupted duplicate cleanup never reissues that command.
+  const { target, owner, revision } = j.request;
+  if (applying && !result.restoreAttempted && !result.rollbackOwner && !result.error && !result.recoveryError &&
+      result.acceptance.owner === target && result.acceptance.guardian === target && result.acceptance.backend === target) {
+    const terminal = j.terminal();
+    const until = performance.now() + 120_000;
+    await withKernelFileLock(path.join(directory, 'update.lock'), () => j.locked(async () => {
+      const confirm = async (fresh: boolean) => {
+        if (performance.now() >= until) throw Error('Interrupted copy inspection timed out');
+        if (fresh) {
+          const observed = await captureUserPair(terminal.generation, target, target);
+          observed.inspect(false);
+        }
+        j.check(fresh);
+        if (!same(j.terminal(), terminal) || !same(await readRuntimeUpdateReceipt(directory), result))
+          throw Error('Changed user acceptance');
+      };
+      await retireInterruptedCopy(OMNITRON_HOME, target, owner, revision, confirm);
+    }), 0).catch(() => { /* Keep the existing host receipt. No implicit retry. */ });
+  }
   return j.terminal();
 }

@@ -524,7 +524,7 @@ function RecoverySelection({ disabled, onReview }: { disabled: boolean; onReview
   const [release, setRelease] = useState('');
   const [runId, setRunId] = useState('');
   const [commit, setCommit] = useState('');
-  return <Stack spacing={1.5}>
+  return <Stack spacing="0.75rem">
     <Typography variant="body2">Review a return release qualified to preserve new writes on the migrated schema.</Typography>
     <TextField size="small" label="Recovery release ID" value={release} disabled={disabled} onChange={event => setRelease(event.target.value)} />
     <TextField size="small" label="Recovery qualification run ID" value={runId} disabled={disabled} onChange={event => setRunId(event.target.value)} />

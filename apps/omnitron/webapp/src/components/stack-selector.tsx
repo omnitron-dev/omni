@@ -78,9 +78,9 @@ function StackFilter({ onChange }: { onChange: (name: string | null) => void }) 
         ) : 'All stacks'}
         MenuProps={{ slotProps: { paper: { sx: { maxHeight: 360, maxWidth: 'calc(100vw - 24px)' } } } }}
         sx={{
-          minWidth: { xs: 94, sm: activeStack ? 104 : 122 }, maxWidth: { xs: 'min(128px, 100%)', sm: 210 }, height: 30,
+          minWidth: { xs: 94, sm: activeStack ? 104 : 122 }, maxWidth: { xs: 'min(128px, 100%)', sm: 210 }, minHeight: 30,
           fontSize: '0.75rem', flexShrink: 1,
-          '& .MuiSelect-select': { py: 0.5, paddingInlineStart: { xs: 1, sm: 1.5 } },
+          '& .MuiSelect-select': { py: '0.1875rem', paddingInlineStart: { xs: 1, sm: 1.5 } },
           ...(readError || unverified ? { color: 'warning.main' } : {}),
         }}
       >

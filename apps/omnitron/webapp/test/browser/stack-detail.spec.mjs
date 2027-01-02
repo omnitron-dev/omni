@@ -1,5 +1,59 @@
 import { test, expect, stubInventory } from './fixtures.mjs';
 
+test('stack filter and recovery labels stay clear of adjacent controls at double text size', async ({ page, url }) => {
+  const stack = { name: 'prod', type: 'remote', status: 'running', apps: [], nodes: [], config: { type: 'remote' } };
+  await stubInventory(page, {
+    'OmnitronProject.listStacks': [stack], 'OmnitronProject.getDeployProgress': [], 'OmnitronRelease.list': { releases: [] },
+    'OmnitronProject.checkRelease': { ok: false, state: 'replacement-unavailable', because: 'Choose a compatible return release',
+      migrationHistory: { kind: 'added-migrations', total: 1, entries: ['003.sql'] } },
+    'OmnitronProject.startStack': () => { throw new Error('Unexpected start'); },
+  }, 'online', { role: 'admin' });
+  await page.goto(url + '/projects/example/stacks/prod');
+  await page.addStyleTag({ content: '* { transition: none !important; }' });
+  const sizes = async check => {
+    for (const width of [320, 411, 1280]) {
+      await page.setViewportSize({ width, height: 840 });
+      for (const px of [16, 32]) {
+        await page.evaluate(size => document.documentElement.style.setProperty('font-size', size + 'px', 'important'), px);
+        await check(width, px);
+      }
+    }
+    await page.evaluate(() => document.documentElement.style.removeProperty('font-size'));
+  };
+  const filter = page.getByRole('combobox', { name: 'Stack filter' });
+  const project = page.getByRole('button', { name: 'Switch workspace: Example' });
+  await expect(filter).toContainText('prod');
+  await sizes(async (width, px) => {
+    const size = await filter.evaluate(el => {
+      const box = el.parentElement.getBoundingClientRect();
+      const field = el.getBoundingClientRect();
+      return { height: box.height, top: field.top, inset: Math.min(field.top - box.top, box.bottom - field.bottom) };
+    });
+    expect(size.inset).toBeGreaterThanOrEqual(-0.5);
+    if (px === 16) expect(size.height).toBe(30);
+    if (width <= 411) expect(size.top).toBeGreaterThanOrEqual(await project.evaluate(el => el.getBoundingClientRect().bottom));
+    await expect(filter).toBeInViewport();
+  });
+
+  await page.getByRole('tab', { name: 'Configuration & actions', exact: true }).click();
+  await page.getByRole('button', { name: 'Deploy release…' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('combobox', { name: 'Release ID' }).fill('next');
+  const inputs = dialog.getByRole('textbox', { name: /^Recovery / });
+  await expect(inputs).toHaveCount(3);
+  for (const input of await inputs.all()) await input.fill('sample');
+  await sizes(async (_, px) => {
+    const gaps = await inputs.evaluateAll(fields => fields.slice(1).map((field, index) => {
+      const bottom = fields[index].getBoundingClientRect().bottom;
+      return { label: field.labels[0].getBoundingClientRect().top - bottom, input: field.getBoundingClientRect().top - bottom };
+    }));
+    for (const gap of gaps) {
+      expect(gap.label).toBeGreaterThan(0);
+      if (px === 16) expect(gap.input).toBeCloseTo(12);
+    }
+  });
+});
+
 test('deploys a prepared release to the selected receiver from the stack workspace', async ({ page, url }) => {
   const digest = 'f'.repeat(64), actions = [];
   const app = { name: 'main', handleKey: 'sample/deployed/main', status: 'online', pid: 213, uptime: 9000, instances: 1, restarts: 0 };

@@ -27,6 +27,10 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
     try {
       const page = await browser.newPage({ offline: true, viewport: { width: 320, height: 450 }, serviceWorkers: 'block' });
       page.setDefaultTimeout(5_000);
+      // Playwright enables native interception asynchronously on the first listener.
+      // Arm it before navigation and leave it on across the reset and second activation.
+      let openings = 0;
+      page.on('filechooser', () => { openings++; });
       await page.route('**/*', (route) => {
         const file = files.get(route.request().url());
         return file ? route.fulfill(file) : route.abort();
@@ -37,6 +41,11 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
       const clear = page.getByRole('button', { name: 'Clear' });
       const output = page.getByRole('status');
       await box.waitFor();
+      const clicks = await input.evaluateHandle((el) => {
+        let count = 0;
+        el.addEventListener('click', () => { count++; });
+        return () => count;
+      });
       // A physical file exercises the browser's same-path selection rules.
       const file = join(directory, 'pixel.png');
       const png = await page.evaluate(() => {
@@ -53,10 +62,17 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
           await page.keyboard.press('Tab');
           expect(await box.evaluate((el) => document.activeElement === el)).toBe(true);
         }
+        const mode = keyboard ? 'Enter' : 'click after reset';
+        const expected = keyboard ? 1 : 2;
+        expect(await input.isEnabled(), mode).toBe(true);
         const [chooser] = await Promise.all([
-          page.waitForEvent('filechooser'),
+          page.waitForEvent('filechooser').catch(async (cause) => {
+            const activations = await clicks.evaluate(read => read());
+            throw new Error(`FieldUploadBox ${mode}: ${activations} input clicks, ${openings} choosers`, { cause });
+          }),
           keyboard ? page.keyboard.press('Enter') : box.click(),
         ]);
+        expect(await input.evaluate((el, chosen) => el === chosen, chooser.element()), mode).toBe(true);
         await chooser.setFiles(file);
         await output.filter({ hasText: 'pixel.png' }).waitFor();
         expect(await count()).toBe(1);
@@ -70,6 +86,8 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
         expect(await image()).toBe('none');
         expect(await count()).toBe(0);
         expect(await input.inputValue()).toBe('');
+        expect(await clicks.evaluate(read => read()), mode).toBe(expected);
+        expect(openings, mode).toBe(expected);
       }
     } finally {
       await browser.close();

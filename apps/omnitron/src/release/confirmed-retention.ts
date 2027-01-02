@@ -8,7 +8,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isReleaseId, readReleaseId, releaseInScope } from '../shared/release-reading.js';
 import type { RuntimeStackScope } from '../shared/dto/project.js';
-import { archivesDetached, loadRelease, retiredArtifacts } from './load.js';
+import { archivesDetached, loadRelease, ReleasePayloadMismatch, retiredArtifacts } from './load.js';
 import type { ReleaseManifest } from './manifest.js';
 import { artifactReleaseContexts } from './origin.js';
 import { matchesCommit, readReleaseManifestRecord } from './store.js';
@@ -98,13 +98,16 @@ function snapshot(root: string, entry: Entry, retired = false) {
   const directory = path.join(source, retired ? retiredArtifacts : 'artifacts');
   const location = pin(directory, true);
   const files = entry.manifest.artifacts.map(a => a.app + '-' + a.version + '.tar.gz').sort();
+  const present = fs.readdirSync(directory).sort();
   if (files.some(name => !/^[A-Za-z0-9][A-Za-z0-9._+-]*\.tar\.gz$/.test(name) || name.includes('..')) ||
-      !isDeepStrictEqual(fs.readdirSync(directory).sort(), files)) throw Error('Unexpected release archives');
-  return {
+      new Set(files).size !== files.length || present.some(name => !files.includes(name))) throw Error('Unexpected release archives');
+  const result = {
     root: pin(root, true), source: pin(source, true), directory: location,
     statics: entry.manifest.statics ? pin(path.join(source, 'statics'), true) : null,
-    manifest: pin(path.join(source, 'manifest.json')), files: files.map(name => ({ name, identity: pin(path.join(directory, name)) })),
+    manifest: pin(path.join(source, 'manifest.json')), files: present.map(name => ({ name, identity: pin(path.join(directory, name)) })),
   };
+  if (present.length !== files.length) throw new ReleasePayloadMismatch('Incomplete release archives');
+  return result;
 }
 
 /** One atomic retirement before freeing payloads. A crash or unlink failure
@@ -137,6 +140,8 @@ export async function retainConfirmedRelease(event: ConfirmedRelease, root: stri
   /** The recipient's independently observed launch before its completed stop. */
   rollback?: Candidate;
   protectedIds(): Promise<readonly string[]>;
+  /** Optional preparation with no filesystem effects, before the final owner read. */
+  inspectInstallations?(candidate: Candidate): Promise<void>;
   withOwnership<T>(candidate: Candidate, action: () => T, phase: 'verify' | 'retire'): T | undefined;
   record(candidate: Candidate, history: string): Promise<void>;
   /** Reconsider only previously detached payloads. Never run retire() twice. */
@@ -149,19 +154,32 @@ export async function retainConfirmedRelease(event: ConfirmedRelease, root: stri
       rollback.manifest.artifactFailures?.length || !rollback.manifest.gates.length ||
       rollback.manifest.gates.some(gate => gate.status !== 'passed'))) throw Error('Missing confirmed release for rollback');
   const candidates = supersededReleases(event, initial, await authority.protectedIds());
+  let damaged: ReleasePayloadMismatch | undefined;
   for (const candidate of candidates) {
     if (rollback && (candidate.id === rollback.id || candidate.digest === rollback.digest)) continue;
     const entry = initial.find(item => item.id === candidate.id)!;
     if (fs.lstatSync(path.join(root, entry.id, 'src'), { throwIfNoEntry: false })) continue;
     if (!authority.withOwnership(candidate, () => true, 'verify')) continue;
-    const expected = snapshot(root, entry);
-    // Pin both inventories before yielding. Stream every declared payload
-    // outside the writer, then compare the exact files inside it.
+    // Pin both inventories before yielding. Hash outside the writer, then
+    // compare the exact files inside it. A rollback error stops the pass.
     const backup = rollback && snapshot(root, rollback);
-    for (const item of rollback ? [entry, rollback] : [entry]) {
-      const verified = await loadRelease(item.id, root);
-      if (verified.manifestSha256 !== item.digest) throw Error('Release changed during verification');
+    let initialFiles: ReturnType<typeof snapshot> | undefined;
+    try {
+      initialFiles = snapshot(root, entry);
+      if ((await loadRelease(entry.id, root)).manifestSha256 !== entry.digest) throw Error('Release changed during verification');
+    } catch (error) {
+      // Only a defect of these obsolete bytes is local to a candidate. Keep
+      // reporting it after independent candidates have been considered.
+      if (!(error instanceof ReleasePayloadMismatch)) throw error;
+      if (initialFiles && !isDeepStrictEqual(snapshot(root, entry), initialFiles))
+        throw Error('Release paths changed', { cause: error });
+      damaged ??= error;
+      continue;
     }
+    const expected = initialFiles;
+    if (rollback && (await loadRelease(rollback.id, root)).manifestSha256 !== rollback.digest)
+      throw Error('Rollback changed during verification');
+    await authority.inspectInstallations?.(candidate);
     const protect = await authority.protectedIds();
     const fresh = inventory(root);
     if (!supersededReleases(event, fresh, protect).some(item => isDeepStrictEqual(item, candidate))) continue;
@@ -178,4 +196,5 @@ export async function retainConfirmedRelease(event: ConfirmedRelease, root: stri
       !fs.readdirSync(path.join(dir, retiredArtifacts)).length &&
       supersededReleases(event, fresh, protect, candidate.id).some(item => isDeepStrictEqual(item, candidate));
   });
+  if (damaged) throw damaged;
 }

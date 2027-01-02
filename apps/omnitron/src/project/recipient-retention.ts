@@ -11,6 +11,8 @@ import { stackExecutionKey, type StackExecutionScope } from '../shared/dto/stack
 import { isReleaseId } from '../shared/release-reading.js';
 import { validReleaseConsumer } from '../shared/release-consumer.js';
 import type { NodeStackStop } from './node-stack-stop.js';
+import { prepareStoppedInstallations, type ApplicationAllocation, type StoppedInstallations } from './recipient-installations.js';
+import { installationFence } from './retired-tree.js';
 import { unreferencedArchive } from './release-retention.js';
 
 /** A single private Files acknowledgment, never a requested directory or removal list. */
@@ -28,7 +30,7 @@ export interface ArchiveNotice {
 }
 
 type Directory = { device: string; inode: string };
-type Publication = { peer: string; rootId: string; release: string; digest: string;
+type Publication = { peer: string; rootId: string; release: string; digest: string; installations?: StoppedInstallations;
   directory: Directory; artifacts: Directory; retired?: string; successor?: string; decision?: string; acknowledgement?: string };
 const hash = (values: unknown[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
 const digest = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
@@ -41,7 +43,7 @@ const directory = (file: string, pin: Directory) => {
 export async function retainRecipientArchive(notice: ArchiveNotice, store: DaemonStateStore, execution: OrchestratorControl,
   confirmOwner: () => Promise<void>,
   guard: (root: string, release: string) => { peer: string; registration: string; runtime: StackExecutionScope;
-    stopped: ReturnType<NodeStackStop['archiveStop']> }) {
+    stopped: ReturnType<NodeStackStop['archiveStop']> }, allocationEvidence?: ApplicationAllocation) {
   const { event, upload, rollback, apps, stop, definition, revision, previous } = notice;
   const scope = stackExecutionKey(event), token = recoveryState.token();
   if (Object.keys(notice).sort().join(',') !== 'apps,definition,digest,event,' + (previous ? 'previous,' : '') + 'revision,rollback,stop,upload' ||
@@ -131,21 +133,48 @@ export async function retainRecipientArchive(notice: ArchiveNotice, store: Daemo
       throw Error('Launch confirmation changed');
     return [rollback];
   };
+  let detach: Awaited<ReturnType<typeof prepareStoppedInstallations>>;
+  let cleanup: Array<() => Promise<void>> | undefined;
   await retainConfirmedRelease(event, root, {
     rollback: { id: prior.id, digest: prior.manifestSha256 },
     protectedIds,
+    async inspectInstallations(item) {
+      if (!allocationEvidence || !grant.installations || !isDeepStrictEqual(item, candidate)) return;
+      try {
+        detach = await prepareStoppedInstallations(key, grant, { ...event, operationId: stop, revision }, allocationEvidence);
+      } catch { /* A missing or changed launch tree is not a grant to remove it. */ }
+    },
     withOwnership: (item, action, phase) => {
       if (retired || !isDeepStrictEqual(item, candidate)) return undefined;
-      return checked(() => {
+      const commit = (locked: boolean) => checked(() => {
         const result = action();
         if (phase === 'retire') {
           const outcome = decision();
+          if (locked && detach && grant.installations) {
+            try {
+              const folders = grant.installations.apps.map(app => app.directory);
+              const other = db.prepare(`SELECT 1 FROM state_kv WHERE key <> ? AND
+                ((key GLOB 'files:release-ack:*' AND instr(value, ?)) OR
+                ${folders.map(() => 'instr(value, ?)').join(' OR ')}) LIMIT 1`).get(key, grant.digest, ...folders);
+              if (!other) cleanup = detach();
+            } catch { /* Preserve uncertain files without undoing archive retirement. */ }
+          }
           store.kvSetSync(key, { ...grant, retired: event.review, successor: event.release, decision: outcome,
+            ...(grant.installations && { applicationRetention: cleanup ? 'detached' : 'deferred' }),
             acknowledgement: acknowledgement(event.review, event.release, outcome) });
           archived = true;
         }
         return result;
       });
+      if (phase === 'retire' && detach) {
+        let entered = false;
+        try { return installationFence(() => { entered = true; return commit(true); }); }
+        catch (error) {
+          if (entered) throw error;
+          // An inaccessible/busy administrative lock can only defer tree cleanup.
+        }
+      }
+      return commit(false);
     },
     async revisit(entries, eligible) {
       // The tombstone never reaches retire(). An exact replay must still
@@ -159,5 +188,10 @@ export async function retainRecipientArchive(notice: ArchiveNotice, store: Daemo
     },
     record: async () => { /* The recipient's receipt is committed under its state writer. */ },
   });
+  // No archive replay reaches this branch. Only the caller that detached the
+  // exact directories can free their contents, after the durable state commit.
+  if (archived && cleanup) for (const remove of cleanup) {
+    try { await remove(); } catch { /* Leave any unverified remainder outside the launch namespace. */ }
+  }
   return archived;
 }

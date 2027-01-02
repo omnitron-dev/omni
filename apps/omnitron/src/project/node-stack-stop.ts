@@ -69,6 +69,10 @@ interface StackStopPorts {
   disableResume(scope: StackExecutionScope, keepInfrastructure?: boolean): void;
   /** Runs inside the same state-store transaction that commits a verified full stop. */
   forgetInfrastructureHold(scope: StackExecutionScope): void;
+  /** Snapshot old launch handles before stopping. Persist only inside the
+   * verified stop transaction. Missing retention evidence cannot fail a stop. */
+  captureInstallations?(plan: NodeStackStopPlan, release: NonNullable<StopRecord['archiveRollback']>):
+    ((receipt: StackExecutionReceipt) => void) | undefined;
   holdInfrastructure?(scope: StackExecutionScope): Promise<void>;
   retireInfrastructure(scope: StackExecutionScope): Promise<void>;
   removeContainer(id: string): Promise<void>;
@@ -420,6 +424,11 @@ export class NodeStackStop {
       if (registration) this.ports.disableResume(registration, plan.keepInfrastructure);
       if (plan.keepInfrastructure) { await this.ports.holdInfrastructure?.(plan); await checkInventory(); }
       const archiveRollback = record.phase === 'prepared' && !plan.audience && this.priorRelease(plan.execution);
+      let remember: ((receipt: StackExecutionReceipt) => void) | undefined;
+      if (archiveRollback) {
+        try { remember = this.ports.captureInstallations?.(plan, archiveRollback); }
+        catch { /* Never infer a directory from an incomplete observation. */ }
+      }
       const applications = plan.execution
         ? await this.ports.execution.stopStackExecution({ operationId: plan.operationId, plan: plan.execution }) : null;
       // Drain existing reconciliation and remove the desired state before
@@ -446,6 +455,9 @@ export class NodeStackStop {
       this.write(scope, currentRecord => {
         if (currentRecord?.plan.operationId !== plan.operationId) throw new Error('Stop authority changed');
         if (!plan.keepInfrastructure && registration) this.ports.forgetInfrastructureHold(registration);
+        if (applications && remember) {
+          try { remember(applications); } catch { /* No binding means no installation retirement. */ }
+        }
         return { plan, phase: 'stopped', receipt, ...(archiveRollback && { archiveRollback }) };
       });
       return receipt;

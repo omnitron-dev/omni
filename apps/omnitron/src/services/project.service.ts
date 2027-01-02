@@ -74,6 +74,7 @@ import { topologySpec } from '../project/topology-plan.js';
 import { StackTargets, type StackTarget } from '../project/stack-targets.js';
 import { type PreparedRemoteSourceRecord, unreferencedArchive } from '../project/release-retention.js';
 import { retainRecipientArchive, type ArchiveNotice } from '../project/recipient-retention.js';
+import { captureStoppedInstallations } from '../project/recipient-installations.js';
 import { confirmStoppedPlacement, inversePreservedLaunch, placementProvisionIntent, remotePlacementReview, reviewReleasePreservation, reviewUnchangedGatewayReturn, type PlacementEndpoint, type RemotePlacement } from '../project/remote-placement.js';
 import { cleanRegisteredCommit, committedStackDeclaration, confirmRegisteredReleaseNode, confirmReleaseRecipient, previousStackDeclaration, registeredStackAtCommit, remoteReleaseSourceKey, remoteReleaseSourcePrefix, type ReleaseRecipient } from '../release/remote-source.js';
 import { accountsForPartialStart, confirmsRelease, launchConfirmation, deploymentApplications, planApplicationChange,
@@ -638,6 +639,8 @@ export class ProjectService extends EventEmitter {
         if (keep) this.setInfrastructurePolicy(scope.project, scope.stack, null);
         this.registry.setStackEnabled(scope.project, scope.stack, false);
       },
+      captureInstallations: (plan, release) => captureStoppedInstallations(
+        this.daemonStateStore, plan, release, () => this.applicationAllocation(plan)),
       forgetInfrastructureHold: scope => this.daemonStateStore.kvDeleteSync(this.infrastructurePolicyKey(scope.project, scope.stack)),
       holdInfrastructure: async scope => {
         await this.drainHostedProvisioning(scope);
@@ -5877,6 +5880,36 @@ export class ProjectService extends EventEmitter {
     }) === true;
   }
 
+  /** This narrower authority concerns executable directories. Never infer it
+   * from a transfer, a path supplied by the publisher, or a missing config. */
+  private applicationAllocation(scope: StackExecutionScope) {
+    const { project, stack } = scope;
+    this.registry.recoveryDigest();
+    const registrations = this.registry.listRegistrations();
+    const [registration] = registrations;
+    const config = this.getLoadedConfig(project);
+    const stacks = config && this.resolveStacks(config, project);
+    const allocation = stacks?.[NODE_STACK];
+    if (!config || !stacks || Object.keys(stacks).length !== 1 || !allocation || allocation.type !== 'local' ||
+        allocation.installedHandoff || allocation.infrastructureOwnership !== 'controller' ||
+        !isDeepStrictEqual(allocation.managedOrigin, { project, stack }) ||
+        registrations.length !== 1 || registration?.name !== project || registration.configuration ||
+        registration.path !== '/opt/omnitron/projects/' + project || !registration.registeredAt ||
+        this.retainedConfiguration || this.localSelection(project, NODE_STACK).read().release) return undefined;
+    const rows = this.orchestrator.list();
+    if (!rows.length || rows.length !== config.apps.length) return undefined;
+    const apps = config.apps.map(app => {
+      const name = project + '/' + NODE_STACK + '/' + app.name;
+      const handle = this.orchestrator.getHandle(name);
+      const row = rows.find(item => item.name === name);
+      if (!row || handle?.name !== name || !sameLaunchCode(handle.entry, app) || !app.releaseRoot ||
+          app.cwd !== app.releaseRoot || handle.entry.cwd !== app.cwd)
+        throw Error('Unexpected application allocation');
+      return { app: app.name, root: app.releaseRoot, row };
+    });
+    return { registration: registration.registeredAt, apps };
+  }
+
   async confirmArchiveRetirement(notice: ArchiveNotice, guard: (root: string, release: string) => string,
     confirmOwner: () => Promise<void>) {
     return retainRecipientArchive(notice, this.daemonStateStore, this.orchestrator, confirmOwner, (root, release) => {
@@ -5893,7 +5926,7 @@ export class ProjectService extends EventEmitter {
         throw Error('Expected a controller-owned application allocation');
       return { peer, registration: registration.registeredAt, runtime: { project, stack: NODE_STACK },
         stopped: this.nodeStackStop.archiveStop({ project, stack }) };
-    });
+    }, () => this.applicationAllocation(notice.event));
   }
 
   private async runReviewedHandoff(scope: StackExecutionScope, release: string, digest: string, dispatch?: DeploymentDispatch): Promise<IStackInfo> {

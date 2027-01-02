@@ -120,6 +120,9 @@ export function assertReleaseId(id: string): void {
 }
 
 export class MissingReleaseError extends Error {}
+/** A regular archive differs from its manifest. Never used for an unreadable
+ * manifest, a changed path, an I/O error, or a failed ownership check. */
+export class ReleasePayloadMismatch extends Error {}
 
 export async function loadRelease(id: string, root: string = releasesRoot()): Promise<LoadedRelease> {
   assertReleaseId(id);
@@ -166,7 +169,7 @@ export async function loadRelease(id: string, root: string = releasesRoot()): Pr
     if (!before.isFile() || fs.realpathSync.native(file) !== physical)
       throw Error('Release artifact must be a physical file in its store');
     if (before.size !== BigInt(a.bytes)) {
-      throw new Error(`Release ${id}: ${a.app}'s tarball is ${before.size} bytes, and the manifest recorded ${a.bytes}`);
+      throw new ReleasePayloadMismatch(`Release ${id}: ${a.app}'s tarball is ${before.size} bytes, and the manifest recorded ${a.bytes}`);
     }
     pins.push({ file, physical, before });
   };
@@ -181,7 +184,7 @@ export async function loadRelease(id: string, root: string = releasesRoot()): Pr
       const pin = pins[start + index]!;
       const sum = result.value;
       if (sum !== a.sha256)
-        throw new Error(`Release ${id}: ${a.app}'s tarball hashes to ${sum.slice(0, 12)}…, and the manifest recorded ${a.sha256.slice(0, 12)}…`);
+        throw new ReleasePayloadMismatch(`Release ${id}: ${a.app}'s tarball hashes to ${sum.slice(0, 12)}…, and the manifest recorded ${a.sha256.slice(0, 12)}…`);
       files.push({ app: a.app, version: a.version, path: pin.file, sha256: sum, bytes: a.bytes, inputs: a.inputs ?? sum });
     }
   }

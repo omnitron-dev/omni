@@ -85,7 +85,7 @@ export interface VerifiedPair extends PreparedMember { requestDirectory: string;
 type PublicationScope = TransferScope & { releaseId: string; manifestSha256: string };
 type PublishedApplication = { artifact: ArtifactInfo; nodeOptions: string; requestOnly?: ArtifactInfo };
 
-export function installationKey(origin: NonNullable<ArtifactInfo['release']>, owner: ApplicationRuntime, nodeOptions: string) {
+export function installationKey(origin: NonNullable<ArtifactInfo['release']>, owner: Pick<ApplicationRuntime, 'root'>, nodeOptions: string) {
   return crypto.createHash('sha256').update(JSON.stringify({ origin, ownerPackage: owner.root, nodeOptions })).digest('hex');
 }
 
@@ -99,7 +99,7 @@ interface RetainedPublication {
   pair: string | null;
 }
 
-function matchesInstallation(directory: string, base: string) {
+export function matchesInstallation(directory: string, base: string) {
   return directory === base || directory.startsWith(base + '-') &&
     /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(directory.slice(base.length + 1));
 }

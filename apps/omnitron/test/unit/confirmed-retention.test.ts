@@ -24,6 +24,13 @@ import { inspectInstalledArtifacts } from '../../src/release/installed-artifacts
 import { boundedInstalledNodeRead } from '../../src/release/installed-release.js';
 import { ProjectService } from '../../src/services/project.service.js';
 import { NodeStackStop } from '../../src/project/node-stack-stop.js';
+import { captureStoppedInstallations } from '../../src/project/recipient-installations.js';
+import { releaseTreeDigest } from '../../src/release/runtime-provenance.js';
+import { releaseArtifactOrigins } from '../../src/release/origin.js';
+import { writeInstalledReleaseReceipt } from '../../src/release/installed-origin.js';
+import * as locks from '../../src/commands/legacy-stage-fence.js';
+import * as deployer from '../../src/services/remote-deployer.service.js';
+import { DEFAULT_LEASE_TIMING } from '../../src/services/node-deploy-lease.js';
 import { ReleaseRpcService } from '../../src/services/release.rpc-service.js';
 import { FileNode } from '../../src/files/file-node.js';
 import { FileNodeRpcService } from '../../src/files/file-node.rpc-service.js';
@@ -194,6 +201,27 @@ it('refuses conflicting detached trees and never follows a redirected static dir
   expect(fs.readFileSync(archive, 'utf8')).toBe(payload);
   expect(authority.record).not.toHaveBeenCalled();
 });
+
+it.each(['hash', 'size', 'missing', 'unexpected entry', 'shared file', 'ownership', 'references', 'manifest'])(
+  'isolates a damaged old payload but stops the whole pass on uncertain authority or inventory (%s)', async fault => {
+    const { root, archive: next, authority } = fixture();
+    const archive = path.join(root, prior.id, 'artifacts', path.basename(next));
+    authority.protectedIds.mockResolvedValue([]);
+    if (fault === 'hash') fs.writeFileSync(archive, 'changed');
+    if (fault === 'size') fs.writeFileSync(archive, 'truncated');
+    if (fault === 'missing') fs.unlinkSync(archive);
+    if (fault === 'unexpected entry') fs.writeFileSync(archive + '.extra', 'unknown');
+    if (fault === 'shared file') fs.linkSync(archive, path.join(root, 'other'));
+    if (fault === 'ownership') vi.spyOn(authority, 'withOwnership').mockImplementation(() => { throw Error('unknown'); });
+    if (fault === 'references') authority.protectedIds.mockRejectedValue(Error('incomplete observations'));
+    if (fault === 'manifest') fs.writeFileSync(path.join(root, old.id, 'manifest.json'), '{}');
+    await expect(retainConfirmedRelease(event, root, authority)).rejects.toThrow();
+    const local = ['hash', 'size', 'missing'].includes(fault);
+    expect(fs.existsSync(next)).toBe(!local);
+    expect(fs.existsSync(path.dirname(archive))).toBe(true);
+    expect(authority.record.mock.calls.map(([item]) => item)).toEqual(local ? [{ id: old.id, digest: old.digest }] : []);
+    for (const row of rows.slice(-5)) expect(fs.readFileSync(path.join(root, row.id, 'artifacts', path.basename(archive)), 'utf8')).toBe(payload);
+  });
 
 it.each(['new registration', 'writer', 'path swap', 'archive bytes', 'external link', 'unfinished', 'duplicate keys'])(
   'does not retire archives after %s', async variant => {
@@ -466,7 +494,8 @@ function memoryState() {
       const row = state.prepare('SELECT value FROM state_kv WHERE key=?').get(key);
       return row ? JSON.parse(String(row['value'])) : null;
     },
-    initSync: () => ({ prepare: state.prepare.bind(state), transaction: (work: () => unknown) => ({ immediate() {
+    initSync: () => ({ get inTransaction() { return state.isTransaction; },
+      prepare: state.prepare.bind(state), transaction: (work: () => unknown) => ({ immediate() {
       beforeWriter();
       state.exec('BEGIN IMMEDIATE');
       try { const result = work(); state.exec('COMMIT'); return result; }
@@ -474,6 +503,194 @@ function memoryState() {
     } }) }),
   };
 }
+
+// Real files and SQLite. Redirect only Linux mount/guard observations and,
+// on Darwin, the kernel's /proc/self/fd path translation to this fixture.
+function isolatedLinux(root: string) {
+  vi.spyOn(os, 'platform').mockReturnValue('linux');
+  const join = path.join, statfs = fs.statfsSync(root, { bigint: true });
+  vi.spyOn(fs, 'statfsSync').mockReturnValue({ ...statfs, type: 0xef53n });
+  vi.spyOn(deployer, 'artifactDirOnNode').mockImplementation((...parts) => join(root, 'opt/omnitron/artifacts', ...parts));
+  const dir = join(root, 'opt/omnitron/locks');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (const name of ['deploy.guard', 'deploy.execution.guard']) fs.writeFileSync(join(dir, name), '', { mode: 0o600 });
+  const original = DEFAULT_LEASE_TIMING.dir;
+  DEFAULT_LEASE_TIMING.dir = dir;
+  const guard = vi.spyOn(locks, 'withExistingStageGuards').mockImplementation((file, uid, work) => {
+    expect(file).toBe(dir);
+    expect(uid).toBe(process.getuid!());
+    return work();
+  });
+  const proc = { mount: '' }, read = fs.readFileSync;
+  vi.spyOn(fs, 'readFileSync').mockImplementation((name, options) => {
+    if (name === '/proc/self/mountinfo') return '1 2 8:1 / / rw - ext4 disk rw\n' + proc.mount;
+    return read(name, options);
+  });
+  if (process.platform !== 'linux') {
+    const paths = new Map<number, string>(), open = fs.openSync, list = fs.readdirSync;
+    const source = (file: string) => {
+      const fd = /^\/proc\/self\/fd\/(\d+)$/.exec(file);
+      return fd ? paths.get(Number(fd[1]))! : file;
+    };
+    vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+      const fd = open(file, flags, mode);
+      if (typeof file === 'string' && file.startsWith(root + '/')) paths.set(fd, file);
+      return fd;
+    });
+    vi.spyOn(path, 'join').mockImplementation((base, ...parts) => join(source(base), ...parts));
+    vi.spyOn(fs, 'readdirSync').mockImplementation((file, options) =>
+      list(typeof file === 'string' ? source(file) : file, options));
+  }
+  return { guard, dir, proc, reset: () => { DEFAULT_LEASE_TIMING.dir = original; } };
+}
+
+it.each(['exact', 'canonical', 'unverified stop', 'other registration', 'owner generation', 'root swapped',
+  'new file', 'mounted', 'busy lease', 'no guard', 'denied guard', 'directory debt', 'second grant',
+  'redirected directory', 'extra link', 'pending operation', 'unknown allocation', 'active path', 'divergent config'])(
+  'reclaims only the stopped immutable installation after the next confirmed launch (%s)', async fault => {
+    vi.stubEnv('OMNITRON_RELEASES_DIR', undefined);
+    const { root, archive } = fixture(true);
+    const machine = isolatedLinux(path.dirname(root));
+    const store = memoryState();
+    try {
+      const temporary = path.join(root, 'packed');
+      fs.mkdirSync(path.join(temporary, 'dist'), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(temporary, 'dist/main.js'), 'throw Error("inspection must never execute me")');
+      fs.symlinkSync('main.js', path.join(temporary, 'dist/link.js'));
+      const target = old.manifest.builtWith.target!;
+      const closure = JSON.stringify({ protocol: 1, nodeOptions: '', runtime: target, payloadSha256: await releaseTreeDigest(temporary, true) });
+      fs.writeFileSync(path.join(temporary, '.omnitron-closure.json'), closure);
+      const closureSha256 = sha(closure);
+      const manifest: ReleaseManifest = { ...old.manifest, artifacts: [{ ...old.manifest.artifacts[0]!, closureSha256,
+        launch: { mode: 'script', file: 'dist/main.js', closureSha256 } }] };
+      const digest = sha(JSON.stringify(manifest)), app = 'alpha', ownerPackage = path.join(root, 'runtime');
+      fs.writeFileSync(path.join(root, old.id, 'manifest.json'), JSON.stringify(manifest));
+      const { origin } = releaseArtifactOrigins(manifest, digest)[0]!;
+      const base = '1-' + deployer.installationKey(origin, { root: ownerPackage }, '');
+      const folder = (name: string) => deployer.artifactDirOnNode(event.project, app, name);
+      const installed = folder(base + (fault === 'canonical' ? '' : '-' + randomUUID()));
+      const neighbours = [folder(base + '-' + randomUUID()), folder('rollback'), folder('current'), path.join(root, '.installed', digest)];
+      fs.mkdirSync(path.dirname(installed), { recursive: true, mode: 0o700 });
+      fs.renameSync(temporary, installed);
+      for (const dir of neighbours) {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(path.join(dir, 'keep'), 'unrelated');
+      }
+      const treeSha256 = await releaseTreeDigest(installed);
+      await writeInstalledReleaseReceipt(installed, { version: 2, root: installed, origin, treeSha256, ownerPackage,
+        installedFrameworkCommit: manifest.omni.commit, nodeOptions: '', target, frameworkContentUnchanged: true, artifactPayloadUnchanged: true });
+      fs.writeFileSync(path.join(installed, '.artifact-sha256'), origin.artifactSha256);
+      const pin = (file: string) => {
+        const s = fs.lstatSync(file, { bigint: true });
+        return { device: String(s.dev), inode: String(s.ino) };
+      };
+      const upload = randomUUID(), key = 'files:release-ack:' + upload;
+      const peer = 'mesh:publisher', registration = '2026-01-01T00:00:00Z';
+      store.kvSetSync(key, { peer, rootId: 'store', release: old.id, digest,
+        directory: pin(path.join(root, old.id)), artifacts: pin(path.dirname(archive)) });
+      const runtime = { project: event.project, stack: 'deployed' };
+      const source = { project: event.project, stack: event.stack };
+      const name = event.project + '/deployed/' + app;
+      let number = 0, stopped = false;
+      const launches = [old, prior, latest].map((item, i) => {
+        const generation = randomUUID();
+        return { name, generation, pid: 100 + i, status: 'online', release: { state: 'confirmed', basis: 'verified-launch',
+          launchId: generation, releaseId: item.id, manifestSha256: i ? item.digest : digest, treeSha256, artifactSha256: origin.artifactSha256 } };
+      });
+      const row = () => launches[number]!;
+      const inspectStackExecution = async () => ({ ...runtime, revision: number * 2 + (stopped ? 2 : 1),
+        phase: stopped ? 'stopped' as const : 'running' as const, apps: [{ name, generation: row().generation }] });
+      const execution = { list: () => [row()] as never, inspectStackExecution,
+        stopStackExecution: async ({ operationId }: { operationId: string }) => {
+          stopped = true;
+          return { ...runtime, operationId, revision: 2 + 2 * number, stopped: [name], observedAt: new Date().toISOString() };
+        } };
+      const location = () => number === 0 || number === 2 && fault === 'active path' ? installed :
+        folder(number === 1 ? 'rollback' : 'current');
+      const entry = () => ({ name: app, cwd: location(), releaseRoot: location(), script: path.join(location(), 'dist/main.js') });
+      const registered = () => ({ name: event.project, path: '/opt/omnitron/projects/' + event.project,
+        registeredAt: number === 2 && fault === 'other registration' ? 'changed' : registration });
+      const project = Object.assign(Object.create(ProjectService.prototype), {
+        daemonStateStore: store, captureRecoveryState: vi.fn(),
+        getLoadedConfig: () => ({ apps: [entry()] }),
+        registry: { get: registered, recoveryDigest: vi.fn(),
+          listRegistrations: () => number === 2 && fault === 'unknown allocation' ? [registered(), registered()] : [registered()] },
+        resolveStacks: () => ({ deployed: { type: 'local', infrastructureOwnership: 'controller', managedOrigin: source } }),
+        orchestrator: { ...execution, getHandle: () => ({ name, entry: {
+          ...entry(), ...(number === 2 && fault === 'divergent config' && { cwd: installed }),
+        } }) },
+      }) as ProjectService;
+      const definition = sha('one allocation');
+      const stops = new NodeStackStop({ ...store, kvUpdateSync<T>(k: string, apply: (value: T | null) => T) {
+        return store.initSync().transaction(() => store.kvUpdateSync(k, apply)).immediate() as T;
+      } }, {
+        execution, captureInstallations: (plan, release) => fault === 'unverified stop' ? undefined :
+          captureStoppedInstallations(store as never, plan, release, () => project['applicationAllocation'](source)),
+        definition: async () => ({ runtime, fingerprint: definition }), containers: async () => [],
+        disableResume: vi.fn(), forgetInfrastructureHold: vi.fn(), retireInfrastructure: vi.fn(), removeContainer: vi.fn(),
+      });
+      Object.assign(project, { nodeStackStop: stops });
+      const finish = async () => {
+        const result = await stops.execute(await stops.prepare({ ...source, applications: true }));
+        stopped = false;
+        number++;
+        return result;
+      };
+      await finish();
+      const grant = () => store.kvGetSync<{ installations?: unknown; applicationRetention?: string }>(key)!;
+      expect(!!grant().installations).toBe(fault !== 'unverified stop');
+      expect(fs.existsSync(installed)).toBe(true);
+      const { operationId: stop } = await finish();
+      const request = { event, upload, digest, rollback: prior.id, stop, definition, revision: 4,
+        apps: [{ handle: name, generation: row().generation, pid: row().pid }] };
+      if (fault === 'mounted') machine.proc.mount = '2 1 8:1 /external ' + installed + '/dist rw - ext4 disk rw\n';
+      if (fault === 'busy lease') fs.writeFileSync(path.join(machine.dir, 'deploy.lease'), 'busy');
+      if (fault === 'no guard') fs.unlinkSync(path.join(machine.dir, 'deploy.execution.guard'));
+      if (fault === 'denied guard') machine.guard.mockImplementation(() => { throw Error('EACCES'); });
+      if (fault === 'directory debt') store.kvSetSync('lifecycle:saved', { cwd: installed });
+      if (fault === 'second grant') store.kvSetSync('files:release-ack:' + randomUUID(), { digest });
+      if (fault === 'pending operation') store.kvSetSync('pipeline:pending', { release: old.id });
+      if (fault === 'extra link') fs.linkSync(path.join(installed, 'dist/main.js'), path.join(path.dirname(root), 'linked'));
+      if (fault === 'root swapped') {
+        fs.renameSync(installed, installed + '-moved');
+        fs.cpSync(installed + '-moved', installed, { recursive: true });
+      }
+      if (fault === 'new file') fs.writeFileSync(path.join(installed, 'dist/runtime.dat'), 'user data');
+      let reads = 0;
+      const notify = () => project.confirmArchiveRetirement(request, () => peer, async () => {
+        if (++reads !== 2) return;
+        if (fault === 'owner generation') row().generation = randomUUID();
+        if (fault === 'redirected directory') {
+          fs.renameSync(path.join(installed, 'dist'), path.join(installed, 'moved'));
+          fs.symlinkSync(neighbours[0]!, path.join(installed, 'dist'));
+        }
+      });
+      const committed = !['pending operation', 'owner generation'].includes(fault);
+      const beforeGuard = fs.statSync(installed, { bigint: true });
+      if (fault === 'owner generation') await expect(notify()).rejects.toThrow('Launch confirmation changed');
+      else expect(await notify()).toBe(committed);
+      const cleaned = ['canonical', 'exact'].includes(fault);
+      expect(fs.existsSync(archive)).toBe(!committed);
+      expect(fs.existsSync(installed)).toBe(!cleaned);
+      if (['no guard', 'denied guard', 'busy lease'].includes(fault)) {
+        expect(machine.guard).toHaveBeenCalledTimes(fault === 'no guard' ? 0 : 1);
+        expect(grant().applicationRetention).toBe('deferred');
+        expect(fs.statSync(installed, { bigint: true }).ino).toBe(beforeGuard.ino);
+        expect(await releaseTreeDigest(installed)).toBe(treeSha256);
+        expect(fs.readdirSync(path.dirname(installed)).some(file => file.startsWith('.retired-'))).toBe(false);
+      }
+      if (cleaned) {
+        expect(grant().applicationRetention).toBe('detached');
+        expect(fs.readdirSync(path.dirname(installed)).filter(file => file.startsWith('.retired-'))).toEqual([]);
+        fs.mkdirSync(installed, { mode: 0o700 });
+        fs.writeFileSync(path.join(installed, 'keep'), 'new installation');
+        expect(await notify()).toBe(true);
+        expect(fs.readFileSync(path.join(installed, 'keep'), 'utf8')).toBe('new installation');
+        expect(machine.guard).toHaveBeenCalledTimes(1);
+      }
+      for (const dir of neighbours) expect(fs.readFileSync(path.join(dir, 'keep'), 'utf8')).toBe('unrelated');
+    } finally { machine.reset(); store.close(); }
+  });
 
 it('retires only the exact acknowledged Netron publication behind the managed stop, launch and local writer fences', async () => {
   vi.stubEnv('OMNITRON_RELEASES_DIR', undefined);
